@@ -1,0 +1,2509 @@
+#Solid Organ Transplant Metagenomic Testing
+#Natasha Spottiswoode
+#June 1 2026
+
+library(ggpattern)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(cowplot)
+library(stringr)
+library(svglite)
+library(broom)
+
+sot <- read.csv("Input/SOT_pub_dataset.csv", check.names = FALSE)
+
+##Change blank antibiotics to no
+sot[["Any Antibiotics"]] <- ifelse(is.na(sot[["Any Antibiotics"]]), "No", sot[["Any Antibiotics"]]) 
+
+###Correct labeling of inpatient/outpatient
+sot[["Inpatient"]] <- ifelse(is.na(sot[["Length of Stay"]]), "Outpatient", "Inpatient")
+
+# ============================================================================
+# EXCLUSION IDs
+# SOT9, SOT85, SOT86, SOT145: impact could not be assessed
+# Excluded from clinical impact figures (Table 1, Fig 2, Sankey) only.
+# All other figures retain all 145 patients.
+# ============================================================================
+uninterpretable_ids <- c("SOT9", "SOT85", "SOT86", "SOT145")
+# ============================================================================
+# For Table 1 RESTRICT TO 141 INTERPRETABLE PATIENTS
+# ============================================================================
+sot_141 <- sot %>%
+  filter(!`Patient ID` %in% uninterpretable_ids)
+
+cat("Patients after exclusion:", nrow(sot_141), "\n")
+
+# ============================================================================
+# HELPER FUNCTIONS
+# ============================================================================
+fmt_pval <- function(p) {
+  if (is.na(p)) return("-")
+  if (p < 0.001) return("<0.001")
+  formatC(round(p, 3), format = "f", digits = 3)
+}
+
+fmt_median_iqr <- function(x) {
+  x <- as.numeric(x[!is.na(x)])
+  if (length(x) == 0) return("NA")
+  sprintf("%.1f (%.1f \u2013 %.1f)", median(x), quantile(x, 0.25), quantile(x, 0.75))
+}
+
+fmt_n_pct <- function(x, n_total) {
+  n <- sum(x == 1 | x == TRUE, na.rm = TRUE)
+  sprintf("%d (%.1f%%)", n, 100 * n / n_total)
+}
+
+pval_continuous  <- function(x, grp) tryCatch(wilcox.test(x ~ grp)$p.value, error = function(e) NA)
+
+# Fisher's exact throughout — simulate.p.value = TRUE handles larger tables
+pval_categorical <- function(x, grp) {
+  tbl <- table(x, grp)
+  tryCatch(
+    fisher.test(tbl, simulate.p.value = TRUE)$p.value,
+    error = function(e) NA
+  )
+}
+
+has_pattern <- function(col, pattern) as.integer(grepl(pattern, col, fixed = TRUE))
+
+# ============================================================================
+# TABLE BUILDER
+# ============================================================================
+build_table1 <- function(df_input, group_col) {
+  data  <- as.data.frame(df_input)
+  grp   <- data[[group_col]]
+  d_yes <- data[grp == "Yes", ]
+  d_no  <- data[grp == "No",  ]
+  n_yes <- sum(grp == "Yes", na.rm = TRUE)
+  n_no  <- sum(grp == "No",  na.rm = TRUE)
+  
+  rows <- list()
+  add_row <- function(label, yes_val, no_val, p_val = "-", indent = FALSE) {
+    rows[[length(rows) + 1]] <<- data.frame(
+      Variable = ifelse(indent, paste0("  ", label), label),
+      Yes      = yes_val,
+      No       = no_val,
+      P        = p_val,
+      stringsAsFactors = FALSE
+    )
+  }
+  
+  # N
+  add_row("N", as.character(n_yes), as.character(n_no))
+  
+  # Setting (inpatient/outpatient)
+  p_inp <- fmt_pval(pval_categorical(data$Inpatient, grp))
+  add_row("Setting (No., %)", "", "", p_inp)
+  add_row("Inpatient",
+          fmt_n_pct(d_yes$Inpatient == "Inpatient", n_yes),
+          fmt_n_pct(d_no$Inpatient  == "Inpatient", n_no), "-", indent = TRUE)
+  add_row("Outpatient",
+          fmt_n_pct(d_yes$Inpatient == "Outpatient", n_yes),
+          fmt_n_pct(d_no$Inpatient  == "Outpatient", n_no), "-", indent = TRUE)
+  
+  # Age: removed from Table 1 — input dataset now stores Age as a 10-year
+  # range (e.g. "40-49") rather than a continuous value, for de-identification.
+  # Median/IQR can no longer be computed from this field. If an age summary
+  # is wanted in Table 1, add a categorical row here (fmt_n_pct per range),
+  # the same way "Transplanted organ(s)" is handled below.
+  
+  # Sex
+  p_sex <- fmt_pval(pval_categorical(data$Sex, grp))
+  add_row("Female Sex (No., %)",
+          fmt_n_pct(d_yes$Sex == "Female", n_yes),
+          fmt_n_pct(d_no$Sex  == "Female", n_no), p_sex)
+  
+  # Race
+  p_race <- fmt_pval(pval_categorical(data$Race, grp))
+  add_row("Race (No., %)", "", "", p_race)
+  for (nm in c("Asian", "Black", "Native American/Alaska Native",
+               "Native Hawaiian/Pacific Islander", "White",
+               "Other/Unknown", "Multiple")) {
+    add_row(nm,
+            fmt_n_pct(d_yes$Race == nm, n_yes),
+            fmt_n_pct(d_no$Race  == nm, n_no), "-", indent = TRUE)
+  }
+  
+  # Days from transplant
+  p_days <- fmt_pval(pval_continuous(as.numeric(data$`Days From Transplant`), grp))
+  add_row("Days from transplant to test (Median, IQR)",
+          fmt_median_iqr(d_yes$`Days From Transplant`),
+          fmt_median_iqr(d_no$`Days From Transplant`), p_days)
+  
+  # Days from admission to test — inpatients only
+  inp_yes <- d_yes[d_yes$Inpatient == "Inpatient", ]
+  inp_no  <- d_no[ d_no$Inpatient  == "Inpatient", ]
+  inp_all <- data[data$Inpatient == "Inpatient", ]
+  p_adm   <- fmt_pval(pval_continuous(
+    as.numeric(inp_all$`Days From Admission to Test`), inp_all[[group_col]]))
+  add_row("Days from admission to test, inpatients (Median, IQR)",
+          fmt_median_iqr(inp_yes$`Days From Admission to Test`),
+          fmt_median_iqr(inp_no$`Days From Admission to Test`), p_adm)
+  
+  # Organs transplanted
+  p_organ <- fmt_pval(pval_categorical(data$`Organs Transplanted`, grp))
+  add_row("Transplanted organ(s) (No., %)", "", "", p_organ)
+  for (org in c("Heart", "Lung", "Kidney", "Liver", "Islet")) {
+    flag_yes <- as.integer(grepl(org, d_yes$`Organs Transplanted`, fixed = TRUE) &
+                             !grepl("/", d_yes$`Organs Transplanted`))
+    flag_no  <- as.integer(grepl(org, d_no$`Organs Transplanted`,  fixed = TRUE) &
+                             !grepl("/", d_no$`Organs Transplanted`))
+    add_row(org,
+            fmt_n_pct(flag_yes, n_yes),
+            fmt_n_pct(flag_no,  n_no), "-", indent = TRUE)
+  }
+  add_row("Multi-organ",
+          fmt_n_pct(as.integer(grepl("/", d_yes$`Organs Transplanted`)), n_yes),
+          fmt_n_pct(as.integer(grepl("/", d_no$`Organs Transplanted`)),  n_no),
+          "-", indent = TRUE)
+  
+  # Immunosuppression
+  p_is <- fmt_pval(pval_categorical(data$`Any Immunosuppression`, grp))
+  add_row("Patient immunosuppression", "", "", p_is)
+  add_row("Any immunosuppression",
+          fmt_n_pct(d_yes$`Any Immunosuppression` == "Yes", n_yes),
+          fmt_n_pct(d_no$`Any Immunosuppression`  == "Yes", n_no),
+          "-", indent = TRUE)
+  for (nm in c("Tacrolimus", "Mycophenolate mofetil", "Prednisone (>20 mg/day)",
+               "TNF inhibitor", "B cell inhibitor (rituximab)",
+               "Thymoglobulin (within 3 months)", "Other")) {
+    flag_all <- has_pattern(data$`Immunosuppression Types`, nm)
+    flag_yes <- has_pattern(d_yes$`Immunosuppression Types`, nm)
+    flag_no  <- has_pattern(d_no$`Immunosuppression Types`,  nm)
+    p_this   <- fmt_pval(pval_categorical(flag_all, grp))
+    add_row(nm,
+            fmt_n_pct(flag_yes, n_yes),
+            fmt_n_pct(flag_no,  n_no), p_this, indent = TRUE)
+  }
+  
+  # Antibiotics
+  p_abx <- fmt_pval(pval_categorical(data$`Any Antibiotics`, grp))
+  add_row("On antibiotics at time of testing (No., %)",
+          fmt_n_pct(d_yes$`Any Antibiotics` == "Yes", n_yes),
+          fmt_n_pct(d_no$`Any Antibiotics`  == "Yes", n_no), p_abx)
+  
+  # Test positive for any organisms
+  p_pos <- fmt_pval(pval_categorical(data$`Test Result`, grp))
+  add_row("Test positive for any organisms (No., %)",
+          fmt_n_pct(d_yes$`Test Result` == "Positive", n_yes),
+          fmt_n_pct(d_no$`Test Result`  == "Positive", n_no), p_pos)
+  
+  # Test positive for any POPS organism
+  pops_flag_all <- as.integer(grepl("(POPS)", data$`Organism Types`, fixed = TRUE))
+  p_pops <- fmt_pval(pval_categorical(pops_flag_all, grp))
+  add_row("Test positive for any POPS organism (No., %)",
+          fmt_n_pct(grepl("(POPS)", d_yes$`Organism Types`, fixed = TRUE), n_yes),
+          fmt_n_pct(grepl("(POPS)", d_no$`Organism Types`,  fixed = TRUE), n_no), p_pops)
+  
+  # Number of organisms
+  p_orgs <- fmt_pval(pval_continuous(as.numeric(data$`Number of Organisms`), grp))
+  add_row("Number of microbes reported (Median, IQR)",
+          fmt_median_iqr(d_yes$`Number of Organisms`),
+          fmt_median_iqr(d_no$`Number of Organisms`), p_orgs)
+  
+  # Other organisms
+  add_row("Other organisms (No., %)", "", "", "-")
+  for (nm in c("Fungi", "Bacteria", "DNA virus", "Parasite")) {
+    flag_yes <- as.integer(grepl(nm, d_yes$`Organism Types`, fixed = TRUE) &
+                             !grepl(paste0(nm, " (POPS)"), d_yes$`Organism Types`, fixed = TRUE))
+    flag_no  <- as.integer(grepl(nm, d_no$`Organism Types`,  fixed = TRUE) &
+                             !grepl(paste0(nm, " (POPS)"), d_no$`Organism Types`,  fixed = TRUE))
+    add_row(nm,
+            fmt_n_pct(flag_yes, n_yes),
+            fmt_n_pct(flag_no,  n_no), "-", indent = TRUE)
+  }
+  
+  # Test indication
+  indication_list <- c(
+    "Pneumonia in immunocompromised host",
+    "High concern for atypical infection",
+    "CNS infection",
+    "CNS infection/unable to sample brain bx or LP",
+    "Deep seated infection",
+    "Fever of unclear origin",
+    "Sepsis, does not fit into above categories",
+    "Neutropenic fever with initial negative workup",
+    "Culture negative endovascular infection",
+    "Other",
+    "Unclear indication from chart review"
+  )
+  ind_matrix  <- sapply(indication_list, function(nm) has_pattern(data$`Clinical Indications`, nm))
+  primary_ind <- apply(ind_matrix, 1, function(r) {
+    matched <- indication_list[r == 1]
+    if (length(matched) == 0) "None" else matched[1]
+  })
+  p_ind_overall <- fmt_pval(pval_categorical(primary_ind, grp))
+  add_row("Test indication (No., %)", "", "", p_ind_overall)
+  for (nm in indication_list) {
+    flag_yes <- has_pattern(d_yes$`Clinical Indications`, nm)
+    flag_no  <- has_pattern(d_no$`Clinical Indications`,  nm)
+    add_row(nm,
+            fmt_n_pct(flag_yes, n_yes),
+            fmt_n_pct(flag_no,  n_no), "-", indent = TRUE)
+  }
+  
+  # ID recommended test
+  p_id <- fmt_pval(pval_categorical(data$`ID Recommending Test`, grp))
+  add_row("Test recommended by ID (No., %)",
+          fmt_n_pct(d_yes$`ID Recommending Test` == "Yes", n_yes),
+          fmt_n_pct(d_no$`ID Recommending Test`  == "Yes", n_no), p_id)
+  
+  # Survival
+  p_surv <- fmt_pval(pval_categorical(data$`Survived Index Hospitalization`, grp))
+  add_row("Survived to hospital discharge (No., %)",
+          fmt_n_pct(d_yes$`Survived Index Hospitalization` == "Yes", n_yes),
+          fmt_n_pct(d_no$`Survived Index Hospitalization`  == "Yes", n_no), p_surv)
+  
+  tbl <- do.call(rbind, rows)
+  yes_label <- paste0(group_col, " = Yes (n=", n_yes, ")")
+  no_label  <- paste0(group_col, " = No (n=",  n_no,  ")")
+  names(tbl)[2:3] <- c(yes_label, no_label)
+  tbl
+}
+
+# ============================================================================
+# BUILD TABLES (using 141-patient dataset)
+# ============================================================================
+cat("=== TABLE 1: Any Positive Impact (n=141) ===\n")
+table1 <- build_table1(sot_141, "Any Positive Impact")
+print(table1, row.names = FALSE)
+
+# ============================================================================
+# SUPPLEMENTARY TABLE 2: Positive impact organisms — long format
+# Matches published columns: Patient ID, Organism With Positive Impact,
+# Impact Category/Categories, Details.
+# NOTE: "Details" is free-text clinical narrative not present in the source
+# dataset (e.g. "Posaconazole started; sinus debridement performed") and
+# must be filled in manually from chart review — left blank here by design.
+# This table remains a MANUAL final step; see README.
+# ============================================================================
+cat("\n=== SUPPLEMENTARY TABLE 2: Positive impact organisms (long format) ===\n")
+supp_table1 <- bind_rows(lapply(1:10, function(i) {
+  sot_141 %>%
+    filter(`Any Positive Impact` == "Yes") %>%
+    select(`Patient ID`,
+           Organism = all_of(paste0("Organism ", i)),
+           Impact   = all_of(paste0("Impact ", i))) %>%
+    mutate(Organism = as.character(Organism), Impact = as.character(Impact)) %>%
+    filter(!is.na(Impact) & grepl("Positive Impact", Impact, fixed = TRUE))
+})) %>%
+  mutate(
+    `Organism With Positive Impact` = trimws(Organism),
+    `Impact Category/Categories`    = Impact,
+    Details                         = NA_character_  # fill in manually from chart review
+  ) %>%
+  select(`Patient ID`, `Organism With Positive Impact`,
+         `Impact Category/Categories`, Details) %>%
+  arrange(`Patient ID`)
+cat("N:", nrow(supp_table1), "\n")
+print(supp_table1)
+
+# ============================================================================
+# SAVE
+# ============================================================================
+write.csv(table1,      "Outputs/Table1_positive_impact.csv",          row.names = FALSE)
+write.csv(supp_table1, "Outputs/SupplTable2_positive_impact_all.csv", row.names = FALSE, na = "")
+
+# =============================================================================
+# FIGURE 1: SPIRAL DIAGRAM
+# Uses all 145 patients (no clinical impact exclusions needed)
+# =============================================================================
+sot <- read.csv("Input/SOT_pub_dataset.csv", check.names = TRUE)
+
+org_color_map <- c(
+  "Fungi (POPS)"        = "#9B30D0",
+  "Bacteria (POPS)"     = "#3A8EE6",
+  "DNA virus (POPS)"    = "#F4A736",
+  "Parasite (POPS)"     = "#33A02C",
+  "Mycobacteria (POPS)" = "#D62728",
+  "Fungi"               = "#AAAAAA",
+  "DNA virus"           = "#888888",
+  "Bacteria"            = "#555555",
+  "Parasite"            = "#88BB88"
+)
+
+org_order <- c(
+  "Fungi (POPS)", "Bacteria (POPS)", "DNA virus (POPS)", "Parasite (POPS)", "Mycobacteria (POPS)",
+  "Fungi", "DNA virus", "Bacteria", "Parasite"
+)
+
+plot_data <- sot %>%
+  filter(!is.na(Days.From.Transplant)) %>%
+  mutate(Days.From.Transplant = as.numeric(Days.From.Transplant)) %>%
+  arrange(Days.From.Transplant) %>%
+  mutate(
+    test_index  = row_number(),
+    n_tests     = n(),
+    is_positive = Test.Result == "Positive",
+    is_useful   = !is.na(Any.Positive.Impact) & Any.Positive.Impact == "Yes",
+    is_pops     = !is.na(Positive.Impact.and.or.POPS.Organism) &
+      Positive.Impact.and.or.POPS.Organism == "Yes",
+  )
+
+n_tests  <- nrow(plot_data)
+max_days <- max(plot_data$Days.From.Transplant, na.rm = TRUE)
+
+get_organism_types <- function(org_string) {
+  if (is.na(org_string) || trimws(org_string) == "") return(character(0))
+  types <- trimws(strsplit(org_string, ",")[[1]])
+  org_order[org_order %in% types]
+}
+
+SVG_W   <- 900
+SVG_H   <- 900
+CX      <- SVG_W / 2
+CY      <- SVG_H / 2 + 30
+n_turns   <- 3.0
+theta_max <- n_turns * 2 * pi
+r_min     <- 30
+r_max     <- 340
+bp1_days  <- 90;  bp1_theta <- theta_max * 0.45
+bp2_days  <- 365; bp2_theta <- theta_max * 0.75
+
+days_to_theta <- function(days) {
+  ifelse(days <= bp1_days,
+         (days / bp1_days) * bp1_theta,
+         ifelse(days <= bp2_days,
+                bp1_theta + ((days - bp1_days) / (bp2_days - bp1_days)) *
+                  (bp2_theta - bp1_theta),
+                bp2_theta + ((days - bp2_days) / (max_days - bp2_days)) *
+                  (theta_max - bp2_theta)
+         )
+  )
+}
+
+theta_to_xy <- function(theta, r) {
+  phi <- pi / 2 - theta
+  x   <- CX + r * cos(phi)
+  y   <- CY - r * sin(phi)
+  c(x, y)
+}
+
+spiral_r <- function(theta) {
+  r_min + (r_max - r_min) * (theta / theta_max)
+}
+
+svg_lines <- c()
+add <- function(...) { svg_lines <<- c(svg_lines, paste0(...)) }
+
+pie_slice_path <- function(cx, cy, r, start_angle, end_angle, fill_color,
+                           stroke_color = "none", stroke_width = 0) {
+  if (abs(end_angle - start_angle) >= 2 * pi - 0.001) {
+    return(sprintf(
+      '<circle cx="%.2f" cy="%.2f" r="%.2f" fill="%s" stroke="%s" stroke-width="%.1f"/>',
+      cx, cy, r, fill_color, stroke_color, stroke_width
+    ))
+  }
+  x1 <- cx + r * cos(start_angle)
+  y1 <- cy - r * sin(start_angle)
+  x2 <- cx + r * cos(end_angle)
+  y2 <- cy - r * sin(end_angle)
+  large_arc <- ifelse(abs(end_angle - start_angle) > pi, 1, 0)
+  sprintf(
+    '<path d="M %.2f %.2f L %.2f %.2f A %.2f %.2f 0 %d 0 %.2f %.2f Z" fill="%s" stroke="%s" stroke-width="%.1f"/>',
+    cx, cy, x1, y1, r, r, large_arc, x2, y2,
+    fill_color, stroke_color, stroke_width
+  )
+}
+
+theta_seq     <- seq(0, theta_max, length.out = 1000)
+spiral_points <- sapply(theta_seq, function(th) {
+  r  <- spiral_r(th)
+  xy <- theta_to_xy(th, r)
+  sprintf("%.2f,%.2f", xy[1], xy[2])
+})
+
+add('<?xml version="1.0" encoding="UTF-8"?>')
+add(sprintf('<svg width="%d" height="%d" xmlns="http://www.w3.org/2000/svg">',
+            SVG_W, SVG_H + 160))
+add('<rect width="100%" height="100%" fill="white"/>')
+add(sprintf('<text x="%d" y="28" text-anchor="middle" font-family="Helvetica, Arial, sans-serif"',
+            SVG_W %/% 2))
+add('  font-size="16" font-weight="bold" fill="#222222">mNGS Tests by Days Post-Transplant</text>')
+add(sprintf('<polyline points="%s"', paste(spiral_points, collapse = " ")))
+add('  fill="none" stroke="#CCCCCC" stroke-width="1.5"/>')
+
+tick_days_v_early <- seq(0,   90,  by = 14)
+tick_days_early   <- seq(90,  365, by = 30)
+tick_days_late    <- seq(730, 5000, by = 365)
+tick_days <- unique(c(tick_days_v_early, tick_days_early, tick_days_late))
+tick_days <- tick_days[tick_days <= max_days]
+
+for (td in tick_days) {
+  th  <- days_to_theta(td)
+  r   <- spiral_r(th)
+  phi <- pi / 2 - th
+  x_in  <- CX + (r - 8) * cos(phi)
+  y_in  <- CY - (r - 8) * sin(phi)
+  x_out <- CX + (r + 8) * cos(phi)
+  y_out <- CY - (r + 8) * sin(phi)
+  add(sprintf('<line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="#999999" stroke-width="1"/>',
+              x_in, y_in, x_out, y_out))
+  x_lbl <- CX + (r + 20) * cos(phi)
+  y_lbl <- CY - (r + 20) * sin(phi)
+  yr_label <- if (td == 0) "0" else if (td <= 90) paste0(round(td / 7), "w") else
+    if (td < 365) paste0(round(td / 30.4), "m") else
+      paste0(round(td / 365), "y")
+  add(sprintf('<text x="%.2f" y="%.2f" text-anchor="middle" dominant-baseline="middle"  font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666">%s</text>',
+              x_lbl, y_lbl, yr_label))
+}
+
+circle_r        <- 7
+feather_len     <- 16
+feather_len_imp <- 36
+
+for (i in 1:n_tests) {
+  row      <- plot_data[i, ]
+  days     <- row$Days.From.Transplant
+  th       <- days_to_theta(days)
+  r_spiral <- spiral_r(th)
+  phi      <- pi / 2 - th
+  
+  x_base <- CX + r_spiral * cos(phi)
+  y_base <- CY - r_spiral * sin(phi)
+  
+  is_highlighted <- !is.na(row$Positive.Impact.and.or.POPS.Organism) &&
+    row$Positive.Impact.and.or.POPS.Organism == "Yes"
+  f_len    <- ifelse(is_highlighted, feather_len_imp, feather_len)
+  f_stroke <- ifelse(is_highlighted, "#999999", "#DDDDDD")
+  f_width  <- ifelse(is_highlighted, 1.0, 0.6)
+  
+  x_tip <- x_base + f_len * cos(phi)
+  y_tip <- y_base - f_len * sin(phi)
+  
+  add(sprintf('<line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="%s" stroke-width="%.1f"/>',
+              x_base, y_base, x_tip, y_tip, f_stroke, f_width))
+  
+  org_types <- get_organism_types(row$Organism.Types)
+  n_slices  <- length(org_types)
+  
+  if (n_slices == 0) {
+    add(sprintf('<circle cx="%.2f" cy="%.2f" r="%.2f" fill="white" stroke="#CCCCCC" stroke-width="1"/>',
+                x_tip, y_tip, circle_r))
+  } else if (n_slices == 1) {
+    fill_col <- org_color_map[[org_types[1]]]
+    add(sprintf('<circle cx="%.2f" cy="%.2f" r="%.2f" fill="%s" stroke="none"/>',
+                x_tip, y_tip, circle_r, fill_col))
+  } else {
+    slice_angle <- 2 * pi / n_slices
+    for (s in seq_along(org_types)) {
+      start_a  <- pi / 2 - (s - 1) * slice_angle
+      end_a    <- pi / 2 - s * slice_angle
+      fill_col <- org_color_map[[org_types[s]]]
+      add(pie_slice_path(x_tip, y_tip, circle_r, end_a, start_a, fill_col))
+    }
+  }
+  
+  if (!is.na(row$is_useful) && row$is_useful) {
+    add(sprintf('<circle cx="%.2f" cy="%.2f" r="%.2f" fill="none" stroke="black" stroke-width="1.8"/>',
+                x_tip, y_tip, circle_r))
+  }
+}
+
+leg_x    <- 30
+leg_y    <- SVG_H + 20
+leg_r    <- 7
+leg_gap  <- 22
+leg_col2 <- SVG_W / 2 + 20
+
+add(sprintf('<text x="%d" y="%d" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="bold" fill="#222222">Legend</text>',
+            leg_x, leg_y))
+
+legend_items <- list(
+  list(col = "#9B30D0", label = "Fungi (POPS)"),
+  list(col = "#3A8EE6", label = "Bacteria (POPS)"),
+  list(col = "#F4A736", label = "DNA virus (POPS)"),
+  list(col = "#D62728", label = "Mycobacteria (POPS)"),
+  list(col = "#33A02C", label = "Parasite (POPS)"),
+  list(col = "#AAAAAA", label = "Other fungus"),
+  list(col = "#888888", label = "Other DNA virus"),
+  list(col = "#555555", label = "Other bacteria"),
+  list(col = "white",   label = "Negative test", stroke = "#CCCCCC"),
+  list(col = "#AAAAAA", label = "Positive impact (black ring)", ring = TRUE)
+)
+
+for (j in seq_along(legend_items)) {
+  item <- legend_items[[j]]
+  if (j <= 5) {
+    lx <- leg_x
+    ly <- leg_y + 15 + (j - 1) * leg_gap
+  } else {
+    lx <- leg_col2
+    ly <- leg_y + 15 + (j - 6) * leg_gap
+  }
+  stroke_col <- if (!is.null(item$stroke)) item$stroke else "none"
+  add(sprintf('<circle cx="%d" cy="%.1f" r="%d" fill="%s" stroke="%s" stroke-width="1"/>',
+              lx + leg_r, ly + 0.5, leg_r, item$col, stroke_col))
+  if (!is.null(item$ring) && item$ring) {
+    add(sprintf('<circle cx="%d" cy="%.1f" r="%d" fill="none" stroke="black" stroke-width="1.8"/>',
+                lx + leg_r, ly + 0.5, leg_r))
+  }
+  add(sprintf('<text x="%d" y="%.1f" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#333333" dominant-baseline="middle">%s</text>',
+              lx + leg_r * 2 + 5, ly + 0.5, item$label))
+}
+
+add('</svg>')
+svg_content <- paste(svg_lines, collapse = "\n")
+writeLines(svg_content, "Outputs/SOT_spiral.svg")
+
+# --- Annotation table ---
+org_name_cols <- paste0("Organism.", 1:10)
+annotation_table <- plot_data %>%
+  filter(Positive.Impact.and.or.POPS.Organism == "Yes") %>%
+  arrange(Days.From.Transplant) %>%
+  mutate(
+    organism_names = apply(
+      select(., all_of(org_name_cols)), 1,
+      function(row) {
+        vals <- trimws(row[!is.na(row) & trimws(row) != ""])
+        if (length(vals) == 0) "Negative test" else paste(vals, collapse = "; ")
+      }
+    )
+  ) %>%
+  select(
+    Patient.ID, Days.From.Transplant, Organs.Transplanted,
+    organism_names, Organism.Types,
+    Any.Positive.Impact, Positive.Impact.and.or.POPS.Organism
+  )
+
+cat("=============================================================================\n")
+cat("ANNOTATION TABLE: POPS / Positive Impact Tests\n")
+cat("=============================================================================\n")
+print(annotation_table)
+write.csv(annotation_table, "Outputs/SOT_spiral_annotations.csv", row.names = FALSE)
+
+# =============================================================================
+# SHARED SETUP (used by Figures 2, 3, 4, 5 and supplementary figures)
+# =============================================================================
+sot <- read.csv("Input/SOT_pub_dataset.csv", check.names = FALSE)
+
+category_colors <- c(
+  "Bacteria"     = "#08519c",
+  "Mycobacteria" = "#d62728",
+  "Viruses"      = "#cc8400",
+  "Fungi"        = "#b47dcc",
+  "Parasites"    = "#2d7a2d",
+  "Other"        = "#888888"
+)
+
+positive_impact_strings <- c(
+  "Positive Impact: Change in therapy by mNGS results",
+  "Positive Impact: Procedure done as a result of testing",
+  "Positive Impact: Procedure avoided as a result of testing",
+  "Positive Impact: mNGS resulted in hospital infection prevention intervention"
+)
+
+is_positive_impact <- function(impact_string) {
+  if (is.na(impact_string) || trimws(impact_string) == "") return(FALSE)
+  any(sapply(positive_impact_strings, function(p) grepl(p, impact_string, fixed = TRUE)))
+}
+
+forest_theme <- theme_minimal() +
+  theme(
+    axis.text.y      = element_text(size = 9),
+    axis.text.x      = element_text(size = 9),
+    axis.title.x     = element_text(size = 9),
+    legend.position  = "none",
+    panel.grid.minor = element_blank(),
+    plot.margin      = margin(5, 10, 5, 5)
+  )
+
+# =============================================================================
+# ORGANISM CATEGORISATION
+# =============================================================================
+categorize_organism <- function(org_name) {
+  org_name <- trimws(org_name)
+  case_when(
+    grepl("virus|CMV|EBV|HSV|HHV|parvovirus|adenovirus|polyomavirus|RSV|SARS|rhinovirus|parainfluenza|torque teno|varicella|VZV",
+          org_name, ignore.case = TRUE) ~ "Viruses",
+    grepl("aspergillus|candida|cryptococcus|mucor|mucorales|rhizopus|pneumocystis|histoplasma|coccidi|blastomyces|fusarium|trichosporon|scedosporium|lomentospora|saksenaea|cunninghamella|lichtheimia|phaeoacremonium|neoconidiobolus",
+          org_name, ignore.case = TRUE) ~ "Fungi",
+    grepl("mycobacterium|mycobacteria|M\\. tuberculosis",
+          org_name, ignore.case = TRUE) ~ "Mycobacteria",
+    grepl("plasmodium|toxoplasma|leishmania|trypanosoma|cryptosporidium|balamuthia|microsporidia",
+          org_name, ignore.case = TRUE) ~ "Parasites",
+    grepl("^$|negative", org_name, ignore.case = TRUE) ~ "Other",
+    TRUE ~ "Bacteria"
+  )
+}
+
+# =============================================================================
+# ORGANISM LOOKUP TABLE
+# =============================================================================
+sot_organism_lookup <- c(
+  "Cytomegalovirus"                            = "CMV",
+  "Cytomegalovirus (CMV)"                      = "CMV",
+  "CMV "                                       = "CMV",
+  "Epstein-Barr Virus"                         = "EBV",
+  "Epstein Barr Virus"                         = "EBV",
+  "Epstein-Barr virus"                         = "EBV",
+  "Epstein-Barr virus (EBV)"                   = "EBV",
+  "HSV1"                                       = "HSV-1",
+  " HSV2"                                      = "HSV-2",
+  "HSV2"                                       = "HSV-2",
+  "Herpes simplex virus 1"                     = "HSV-1",
+  "Herpes simplex virus 1 "                    = "HSV-1",
+  "Herpes simplex virus type 1 (HSV-1)"        = "HSV-1",
+  "VZV"                                        = "Varicella-zoster virus (VZV)", 
+  "Rhizopus delemar"                           = "Mucorales spp.",
+  "Rhizopus microsporus"                       = "Mucorales spp.",
+  "Rhizopus spp."                              = "Mucorales spp.",
+  "Saksenaea vasiformis"                       = "Mucorales spp.",
+  "E coli"                                     = "Escherichia coli",
+  "E. coli"                                    = "Escherichia coli",
+  "Eschericia coli"                            = "Escherichia coli",
+  "Bartonella henslae"                         = "Bartonella henselae",
+  "Bartonella Henselae"                        = "Bartonella henselae",
+  "Human parvovirus B19"                       = "Parvovirus B19",
+  "Acinetobacter baumanii"                     = "Acinetobacter baumannii",
+  "BK polyomavirus"                            = "Human polyomavirus spp.",
+  "BK polyomavirus (Betapolyomavirus hominis)" = "Human polyomavirus spp.",
+  "JC polyomavirus"                            = "Human polyomavirus spp.",
+  "Human polyomavirus 6"                       = "Human polyomavirus spp.",
+  "Human polyomavirus 7"                       = "Human polyomavirus spp.",
+  "Human adenovirus B"                         = "Adenovirus",
+  "Human adenovirus B "                        = "Adenovirus",
+  "Torque teno virus 28"                       = "Torque teno virus",
+  "Rothia (Stomatococcus) mucilaginosa"        = "Rothia mucilaginosa",
+  "Rothia mucilaginosa "                       = "Rothia mucilaginosa",
+  "rothia mucilaginoa"                         = "Rothia mucilaginosa",
+  "rothia dentocariosa"                        = "Rothia dentocariosa",
+  "Enterobacter cloacae "                      = "Enterobacter cloacae",
+  "klebsiella pneumoniae"                      = "Klebsiella pneumoniae",
+  "Klebsiella pneumoniae "                     = "Klebsiella pneumoniae",
+  "Veillonella parvula "                       = "Veillonella parvula",
+  "veillonella dispar"                         = "Veillonella dispar",
+  "Veillonella spp"                            = "Veillonella spp.",
+  "Mycobacterium tuberculosis"                 = "M. tuberculosis",
+  "Mycobacterium Tuberculosis"                 = "M. tuberculosis",
+  "Pulmonary TB"                               = "M. tuberculosis",
+  "TB"                                         = "M. tuberculosis",
+  "abiotrophia defectiva"                      = "Abiotrophia defectiva",
+  "balamuthia mandrillaris"                    = "Balamuthia mandrillaris",
+  "listeria monocytogenes"                     = "Listeria monocytogenes",
+  "enterococcus faecium"                       = "Enterococcus faecium",
+  "Mycoplasma hominid"                         = "Mycoplasma hominis",
+  "Phocaeicola vulgatus "                      = "Phocaeicola vulgatus",
+  "Nocardia farcinica "                        = "Nocardia farcinica",
+  "Aspergillus fumigatus "                     = "Aspergillus fumigatus",
+  "Atopobium vaginae "                         = "Atopobium vaginae",
+  "Bordetella hinzii "                         = "Bordetella hinzii",
+  "bacillus cerius"                            = "Bacillus cereus",
+  "Weissella confus"                           = "Weissella confusa",
+  "Kaposi sarcoma associated herpesvirus"      = "HHV-8",
+  "Lomentospora prolificans"                   = "Lomentospora/Scedosporium"
+)
+
+# =============================================================================
+# RESHAPE TO ORGANISM-LEVEL LONG FORMAT (all 145 patients)
+# =============================================================================
+sot_long <- bind_rows(lapply(1:10, function(i) {
+  sot %>%
+    select(
+      `Patient ID`,
+      `Any Positive Impact`,
+      `Positive Impact and/or POPS Organism`,
+      `ID Recommending Test`,
+      `Clinical Indications`,
+      `Organism Types`,
+      organism = all_of(paste0("Organism ", i)),
+      impact   = all_of(paste0("Impact ",   i))
+    ) %>%
+    mutate(org_num = i)
+})) %>%
+  filter(!is.na(organism) & trimws(organism) != "") %>%
+  mutate(organism = trimws(organism)) %>%
+  mutate(organism = ifelse(organism %in% names(sot_organism_lookup),
+                           sot_organism_lookup[organism],
+                           organism)) %>%
+  mutate(
+    organism_clean = case_when(
+      grepl("^Staphylococcus aureus",    organism, ignore.case = TRUE) ~ "Staphylococcus aureus",
+      grepl("^Staphylococcus",           organism, ignore.case = TRUE) ~ "Staphylococcus spp.",
+      grepl("^Streptococcus pneumoniae", organism, ignore.case = TRUE) ~ "Streptococcus pneumoniae",
+      grepl("^Streptococcus pyogenes",   organism, ignore.case = TRUE) ~ "Streptococcus pyogenes",
+      grepl("^Streptococcus",            organism, ignore.case = TRUE) ~ "Streptococcus spp.",
+      grepl("^Pseudomonas aeruginosa",   organism, ignore.case = TRUE) ~ "Pseudomonas aeruginosa",
+      grepl("^Pseudomonas",              organism, ignore.case = TRUE) ~ "Pseudomonas spp.",
+      grepl("^M\\. tuberculosis",        organism, ignore.case = TRUE) ~ "M. tuberculosis",
+      grepl("^Mycobacterium",            organism, ignore.case = TRUE) ~ "Mycobacterium (Non-TB)",
+      grepl("^Aspergillus",              organism, ignore.case = TRUE) ~ "Aspergillus spp.",
+      grepl("^Rothia",                   organism, ignore.case = TRUE) ~ "Rothia spp.",
+      grepl("^Enterococcus",             organism, ignore.case = TRUE) ~ "Enterococcus spp.",
+      grepl("^Enterobacter",             organism, ignore.case = TRUE) ~ "Enterobacter spp.",
+      grepl("^Candida",                  organism, ignore.case = TRUE) ~ "Candida spp.",
+      grepl("^Nocardia",                 organism, ignore.case = TRUE) ~ "Nocardia spp.",
+      grepl("^Klebsiella",               organism, ignore.case = TRUE) ~ "Klebsiella spp.",
+      grepl("^Prevotella",               organism, ignore.case = TRUE) ~ "Prevotella spp.",
+      grepl("^Veillonella",              organism, ignore.case = TRUE) ~ "Veillonella spp.",
+      grepl("^Actinomyces",              organism, ignore.case = TRUE) ~ "Actinomyces spp.",
+      grepl("^Bartonella",               organism, ignore.case = TRUE) ~ "Bartonella spp.",
+      grepl("^Haemophilus",              organism, ignore.case = TRUE) ~ "Haemophilus spp.",
+      grepl("^Lactobacillus",            organism, ignore.case = TRUE) ~ "Lactobacillus spp.",
+      grepl("^Moraxella",                organism, ignore.case = TRUE) ~ "Moraxella spp.",
+      grepl("^Campylobacter",            organism, ignore.case = TRUE) ~ "Campylobacter spp.",
+      grepl("^Pediococcus",              organism, ignore.case = TRUE) ~ "Pediococcus spp.",
+      grepl("^Ureaplasma",               organism, ignore.case = TRUE) ~ "Ureaplasma spp.",
+      grepl("^Mycoplasma",               organism, ignore.case = TRUE) ~ "Mycoplasma spp.",
+      grepl("^Escherichia",              organism, ignore.case = TRUE) ~ "Escherichia coli",
+      grepl("^Varicella",                organism, ignore.case = TRUE) ~ "Varicella-zoster virus (VZV)", 
+      TRUE ~ organism
+    ),
+    useful   = as.integer(sapply(impact, is_positive_impact)),
+    category = case_when(
+      organism_clean == "M. tuberculosis"        ~ "Mycobacteria",
+      organism_clean == "Mycobacterium (Non-TB)" ~ "Mycobacteria",
+      TRUE ~ sapply(organism_clean, categorize_organism)
+    ),
+    is_pops_raw = grepl("(POPS)", `Organism Types`, fixed = TRUE)
+  )
+
+sot_long_unique <- sot_long %>%
+  group_by(`Patient ID`, organism_clean) %>%
+  arrange(desc(useful)) %>%
+  slice(1) %>%
+  ungroup()
+
+# =============================================================================
+# is_pops_organism
+# =============================================================================
+is_pops_organism <- function(org_name) {
+  pops_patterns <- c(
+    "^Chlamydia", "^Bartonella", "^Bordetella", "^Borrelia",
+    "^Burkholderia", "^Legionella", "^Leptospira", "^Listeria",
+    "^Nocardia", "^Ureaplasma", "^Shigella",
+    "^Aspergillus", "^Blastomyces", "^Coccidi", "^Cryptococcus",
+    "^Cunninghamella", "^Fusarium", "^Histoplasma", "^Lichtheimia",
+    "^Lomentospora", "^Mucor", "^Mucorales", "^Pneumocystis",
+    "^Saksenaea", "^Scedosporium", "^Rhizopus", "^Trichosporon",
+    "^Phaeoacremonium", "^Neoconidiobolus",
+    "^Adenovirus", "^Parvovirus",
+    "^M\\. tuberculosis", "^Mycobacterium",
+    "^Balamuthia", "^Toxoplasma", "^Leishmania",
+    "^Plasmodium", "^Trypanosoma", "^Cryptosporidium",
+    "^Mycoplasma"
+  )
+  any(sapply(pops_patterns, function(p) grepl(p, org_name, ignore.case = TRUE)))
+}
+
+sot_long_unique <- sot_long_unique %>%
+  mutate(
+    is_pops_organism = sapply(organism_clean, is_pops_organism),
+    category_detail = case_when(
+      is_pops_organism & category == "Fungi"        ~ "POPS Fungi",
+      is_pops_organism & category == "Bacteria"     ~ "POPS Bacteria",
+      is_pops_organism & category == "Viruses"      ~ "POPS DNA virus",
+      is_pops_organism & category == "Mycobacteria" ~ "POPS Mycobacteria",
+      is_pops_organism & category == "Parasites"    ~ "POPS Parasites",
+      category == "Fungi"                           ~ "Fungi",
+      category == "Bacteria"                        ~ "Bacteria",
+      category == "Viruses"                         ~ "DNA virus",
+      TRUE                                          ~ NA_character_
+    )
+  )
+
+# sot_long_unique retains all 145 patients for mortality/survival figures.
+# For clinical impact figures (Fig 2, Sankey) use sot_long_unique_141.
+sot_long_unique_141 <- sot_long_unique %>%
+  filter(!`Patient ID` %in% uninterpretable_ids)
+
+analysis_data_c <- sot_long_unique_141 %>%
+  filter(!is.na(category_detail) &
+           !category_detail %in% c("POPS Parasites"))
+
+cat("Category detail distribution (141-patient set):\n")
+print(table(sot_long_unique_141$category_detail, useNA = "ifany"))
+
+# =============================================================================
+# FIGURE 2: CLINICAL UTILITY BY ORGANISM (uses 141-patient set)
+# =============================================================================
+
+# --- Panel A: POPS (Yes/No) vs Positive Clinical Impact (Yes/No) ---
+cont_table_a <- table(
+  "Positive Impact" = sot_long_unique_141$useful,
+  "POPS"            = sot_long_unique_141$is_pops_organism
+)
+fisher_a <- fisher.test(cont_table_a)
+p_text_a  <- ifelse(fisher_a$p.value < 0.0001, "p < 0.0001",
+                    paste0("p = ", sprintf("%.3f", fisher_a$p.value)))
+
+plot_a <- sot_long_unique_141 %>%
+  mutate(
+    useful_label = ifelse(useful == 1, "Yes", "No"),
+    pops_label   = ifelse(is_pops_organism, "Yes", "No")
+  ) %>%
+  count(useful_label, pops_label) %>%
+  group_by(pops_label) %>%
+  mutate(total = sum(n), pct = round(n / total * 100, 1),
+         label = paste0(n, "\n(", pct, "%)")) %>%
+  ungroup()
+
+panel_a <- ggplot(plot_a,
+                  aes(x = useful_label, y = pops_label, fill = pct)) +
+  geom_tile(color = "white", linewidth = 2) +
+  geom_text(aes(label = label), size = 4, fontface = "bold") +
+  annotate("text", x = 1.5, y = 2.6, label = p_text_a,
+           size = 3.5, fontface = "italic", color = "gray30", hjust = 0.5) +
+  scale_fill_gradient(low = "#d1e5f0", high = "#08519c", guide = "none") +
+  labs(x = "Positive Clinical Impact",
+       y = "POPS") +
+  theme_minimal() +
+  theme(axis.text = element_text(size = 9), axis.title = element_text(size = 9),
+        legend.position = "none", panel.grid = element_blank(),
+        plot.margin = margin(15, 10, 5, 10)) +
+  coord_cartesian(clip = "off")
+
+ggsave("Outputs/SOT_figure2_panel_a.svg", panel_a, width = 7, height = 5.5, units = "cm")
+
+# --- Panel B: Per-organism OR (uses 141-patient set) ---
+calculate_or_organism <- function(org_name, data) {
+  data <- data %>% mutate(has_org = as.integer(organism_clean == org_name))
+  tryCatch({
+    ct <- table(data$has_org, data$useful)
+    if (nrow(ct) < 2 | ncol(ct) < 2)
+      return(tibble(OR = NA, lower_CI = NA, upper_CI = NA, p_value = NA))
+    ft <- fisher.test(ct)
+    tibble(OR = ft$estimate, lower_CI = ft$conf.int[1],
+           upper_CI = ft$conf.int[2], p_value = ft$p.value)
+  }, error = function(e) tibble(OR = NA, lower_CI = NA, upper_CI = NA, p_value = NA))
+}
+
+frequent_organisms <- sot_long_unique_141 %>%
+  count(organism_clean) %>% filter(n >= 3) %>% pull(organism_clean)
+
+or_results_b_raw <- sot_long_unique_141 %>%
+  filter(organism_clean %in% frequent_organisms) %>%
+  group_by(organism_clean, category) %>%
+  summarise(total = n(), useful_count = sum(useful), .groups = "drop") %>%
+  rowwise() %>%
+  mutate(stats = list(calculate_or_organism(organism_clean, sot_long_unique_141))) %>%
+  unnest(stats) %>%
+  ungroup() %>%
+  rename(p_value_raw = p_value)
+
+or_results_b <- or_results_b_raw %>%
+  mutate(
+    p_value_adj = p.adjust(p_value_raw, method = "BH"),
+    OR_display = case_when(
+      is.infinite(OR) & OR > 0 ~ 60, is.infinite(OR) & OR < 0 ~ 0.1,
+      OR == 0 | OR < 0.1 ~ 0.1, TRUE ~ OR),
+    lower_CI_display = case_when(
+      is.infinite(lower_CI) | lower_CI < 0.1 ~ 0.1, TRUE ~ lower_CI),
+    upper_CI_display = case_when(
+      is.infinite(upper_CI) | upper_CI > 60 ~ 60, TRUE ~ upper_CI),
+    fill_color = case_when(p_value_adj < 0.1 ~ as.character(category), TRUE ~ "white"),
+    p_label = case_when(
+      p_value_adj < 0.001 ~ "q<0.001*",
+      p_value_adj < 0.01  ~ paste0("q=", sprintf("%.3f", p_value_adj), "*"),
+      p_value_adj < 0.1   ~ paste0("q=", sprintf("%.2f",  p_value_adj), "*"),
+      TRUE                ~ "NS"
+    )
+  ) %>%
+  arrange(OR_display) %>%
+  mutate(organism_clean = factor(organism_clean, levels = organism_clean))
+
+n_organisms <- nrow(or_results_b)
+
+panel_b <- ggplot(or_results_b,
+                  aes(y = organism_clean, x = OR_display, color = category)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "gray50", linewidth = 0.8) +
+  geom_errorbarh(aes(xmin = lower_CI_display, xmax = upper_CI_display),
+                 height = 0.2, linewidth = 0.4, alpha = 0.5) +
+  geom_point(aes(size = total, fill = fill_color), shape = 21, stroke = 1.5) +
+  geom_text(aes(x = upper_CI_display, label = p_label),
+            hjust = -0.15, size = 2.8, fontface = "italic") +
+  annotate("segment", x = 0.55, xend = 0.15,
+           y = n_organisms + 1.5, yend = n_organisms + 1.5,
+           arrow = arrow(length = unit(0.3, "cm"), type = "closed"),
+           color = "gray30", linewidth = 1) +
+  annotate("text", x = 0.3, y = n_organisms + 2.2, label = "Negative/Neutral",
+           hjust = 0.5, size = 3, fontface = "bold", color = "gray30") +
+  annotate("segment", x = 1.8, xend = 6,
+           y = n_organisms + 1.5, yend = n_organisms + 1.5,
+           arrow = arrow(length = unit(0.3, "cm"), type = "closed"),
+           color = "gray30", linewidth = 1) +
+  annotate("text", x = 3.5, y = n_organisms + 2.2, label = "Positive",
+           hjust = 0.5, size = 3, fontface = "bold", color = "gray30") +
+  scale_color_manual(values = category_colors) +
+  scale_fill_manual(values = c(category_colors, "white" = "white"), guide = "none") +
+  scale_size_continuous(range = c(3, 14)) +
+  scale_x_continuous(
+    trans = "log10",
+    breaks = c(0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 60),
+    labels = c("0.1", "0.2", "0.5", "1", "2", "5", "10", "20", ">20"),
+    limits = c(0.1, 60)) +
+  coord_cartesian(clip = "off", ylim = c(0.5, n_organisms + 3)) +
+  labs(x = "Odds Ratio (log scale)", y = "") +
+  forest_theme +
+  theme(plot.margin = margin(5, 40, 5, 5))
+
+ggsave("Outputs/SOT_figure2_panel_b.svg", panel_b, width = 10, height = 14, units = "cm")
+
+# --- Panel C: Per-category OR (uses 141-patient set) ---
+category_detail_colors <- c(
+  "POPS Bacteria"     = "#08519c",
+  "POPS Fungi"        = "#b47dcc",
+  "POPS DNA virus"    = "#cc8400",
+  "POPS Mycobacteria" = "#d62728",
+  "Bacteria"          = "#6baed6",
+  "Fungi"             = "#d4a0f0",
+  "DNA virus"         = "#f4c36b"
+)
+
+calc_or_category_detail <- function(cat_name, data) {
+  data <- data %>% mutate(has_cat = as.integer(category_detail == cat_name))
+  tryCatch({
+    ct <- table(data$has_cat, data$useful)
+    if (nrow(ct) < 2 | ncol(ct) < 2)
+      return(tibble(OR = NA, lower_CI = NA, upper_CI = NA, p_value = NA))
+    ft <- fisher.test(ct)
+    tibble(OR = ft$estimate, lower_CI = ft$conf.int[1],
+           upper_CI = ft$conf.int[2], p_value = ft$p.value)
+  }, error = function(e) tibble(OR = NA, lower_CI = NA, upper_CI = NA, p_value = NA))
+}
+
+category_detail_results_raw <- analysis_data_c %>%
+  group_by(category_detail) %>%
+  summarise(total = n(), useful_count = sum(useful), .groups = "drop") %>%
+  rowwise() %>%
+  mutate(stats = list(calc_or_category_detail(category_detail, analysis_data_c))) %>%
+  unnest(stats) %>%
+  ungroup() %>%
+  rename(p_value_raw = p_value)
+
+category_detail_results <- category_detail_results_raw %>%
+  mutate(
+    p_value_adj = p.adjust(p_value_raw, method = "BH"),
+    p_label = case_when(
+      p_value_adj < 0.001 ~ "q<0.001*",
+      p_value_adj < 0.01  ~ paste0("q=", sprintf("%.3f", p_value_adj), "*"),
+      p_value_adj < 0.1   ~ paste0("q=", sprintf("%.2f",  p_value_adj), "*"),
+      TRUE                ~ "NS"),
+    OR_display       = case_when(
+      is.infinite(OR) & OR > 0 ~ 20, OR < 0.1 | OR == 0 ~ 0.1, TRUE ~ OR),
+    lower_CI_display = case_when(
+      is.infinite(lower_CI) | lower_CI < 0.1 ~ 0.1, TRUE ~ lower_CI),
+    upper_CI_display = case_when(
+      is.infinite(upper_CI) | upper_CI > 20 ~ 20, TRUE ~ upper_CI),
+    fill_color = ifelse(p_value_adj < 0.1,
+                        category_detail_colors[as.character(category_detail)],
+                        "white")
+  ) %>%
+  arrange(OR_display) %>%
+  mutate(category_detail = factor(category_detail, levels = category_detail))
+
+n_cat <- nrow(category_detail_results)
+
+panel_c <- ggplot(category_detail_results,
+                  aes(y = category_detail, x = OR_display)) +
+  geom_vline(xintercept = 1, linetype = "dashed",
+             color = "gray50", linewidth = 0.8) +
+  geom_errorbarh(aes(xmin = lower_CI_display, xmax = upper_CI_display,
+                     color = category_detail),
+                 height = 0.15, linewidth = 0.8, alpha = 0.7) +
+  geom_point(aes(size = total, fill = fill_color, color = category_detail),
+             shape = 21, stroke = 1.5) +
+  scale_fill_identity() +
+  scale_color_manual(values = category_detail_colors, guide = "none") +
+  geom_text(aes(x = upper_CI_display, label = p_label),
+            hjust = -0.15, size = 2.8, fontface = "italic") +
+  annotate("segment", x = 0.55, xend = 0.15,
+           y = n_cat + 1.2, yend = n_cat + 1.2,
+           arrow = arrow(length = unit(0.25, "cm"), type = "closed"),
+           color = "gray30", linewidth = 0.8) +
+  annotate("text", x = 0.3, y = n_cat + 1.8,
+           label = "Negative/Neutral",
+           hjust = 0.5, size = 2.8, fontface = "bold", color = "gray30") +
+  annotate("segment", x = 1.8, xend = 6,
+           y = n_cat + 1.2, yend = n_cat + 1.2,
+           arrow = arrow(length = unit(0.25, "cm"), type = "closed"),
+           color = "gray30", linewidth = 0.8) +
+  annotate("text", x = 3.5, y = n_cat + 1.8,
+           label = "Positive",
+           hjust = 0.5, size = 2.8, fontface = "bold", color = "gray30") +
+  scale_size_continuous(range = c(3, 12)) +
+  scale_x_continuous(
+    trans  = "log10",
+    breaks = c(0.1, 0.5, 1, 2, 5, 10, 20),
+    labels = c("0.1", "0.5", "1", "2", "5", "10", ">10"),
+    limits = c(0.08, 35)
+  ) +
+  coord_cartesian(ylim = c(0.5, n_cat + 2.5), clip = "off") +
+  labs(x = "Odds Ratio (log scale)", y = "") +
+  forest_theme +
+  theme(
+    axis.text.y  = element_text(size = 9, face = "bold"),
+    axis.text.x  = element_text(size = 9),
+    plot.margin  = margin(5, 35, 5, 5)
+  )
+
+ggsave("Outputs/SOT_figure2_panel_c.svg", panel_c, width = 9, height = 7.5, units = "cm")
+
+# --- Figure 2 CSV exports (141-patient set) ---
+utility_panel_b_export <- or_results_b_raw %>%
+  mutate(
+    n_not_useful   = total - useful_count,
+    pct_useful     = round(100 * useful_count / total, 1),
+    pct_not_useful = round(100 * (total - useful_count) / total, 1),
+    p_value_adj    = p.adjust(p_value_raw, method = "BH")
+  ) %>%
+  select(
+    organism = organism_clean, category,
+    n_total = total, n_useful = useful_count, n_not_useful,
+    pct_useful, pct_not_useful, OR, CI_lower = lower_CI, CI_upper = upper_CI,
+    p_value_raw, p_value_adj
+  ) %>%
+  arrange(desc(OR))
+
+write.csv(utility_panel_b_export, "Outputs/utility_panel_b_organism.csv", row.names = FALSE)
+
+utility_panel_c_export <- category_detail_results_raw %>%
+  mutate(
+    n_not_useful   = total - useful_count,
+    pct_useful     = round(100 * useful_count / total, 1),
+    pct_not_useful = round(100 * (total - useful_count) / total, 1),
+    p_value_adj    = p.adjust(p_value_raw, method = "BH")
+  ) %>%
+  select(
+    category = category_detail,
+    n_total = total, n_useful = useful_count, n_not_useful,
+    pct_useful, pct_not_useful, OR, CI_lower = lower_CI, CI_upper = upper_CI,
+    p_value_raw, p_value_adj
+  ) %>%
+  arrange(desc(OR))
+
+write.csv(utility_panel_c_export, "Outputs/utility_panel_c_category.csv", row.names = FALSE)
+
+# =============================================================================
+# FIGURE 3: VERSA SCORE VIOLIN PLOTS
+# =============================================================================
+library(pROC)
+
+# Prompt engineering exclusions — DIFFERENT for each prompt
+pops_eng_ids <- c("SOT57", "SOT59", "SOT60", "SOT61")  # POPS diagnosis prompt
+util_eng_ids <- c("SOT3",  "SOT57", "SOT59", "SOT61")  # Clinical utility prompt
+
+# ----------------------------------------------------------------------------
+# POPS DIAGNOSIS HELPER
+# Scans Diagnosis 1-5 for a patient. Returns TRUE if any POPS organism is among
+# the final adjudicated microbiological diagnoses (regardless of whether mNGS
+# detected it), and assigns a single POPS category using the legend hierarchy:
+# Fungi > Mycobacteria > Bacteria > Viruses > Parasites.
+# ----------------------------------------------------------------------------
+get_pops_diagnosis_info <- function(diag_strings) {
+  diag_strings <- diag_strings[
+    !is.na(diag_strings) & trimws(diag_strings) != "" & diag_strings != "nan"
+  ]
+  if (length(diag_strings) == 0) return(list(has_pops = FALSE, cat = "None"))
+  
+  pops_flags <- sapply(diag_strings, is_pops_organism)
+  if (!any(pops_flags)) return(list(has_pops = FALSE, cat = "None"))
+  
+  pops_diags <- diag_strings[pops_flags]
+  cats <- sapply(pops_diags, categorize_organism)
+  
+  if ("Fungi"        %in% cats) return(list(has_pops = TRUE, cat = "Fungi"))
+  if ("Mycobacteria" %in% cats) return(list(has_pops = TRUE, cat = "Mycobacteria"))
+  if ("Bacteria"     %in% cats) return(list(has_pops = TRUE, cat = "Bacteria"))
+  if ("Viruses"      %in% cats) return(list(has_pops = TRUE, cat = "Viruses"))
+  if ("Parasites"    %in% cats) return(list(has_pops = TRUE, cat = "Parasites"))
+  list(has_pops = TRUE, cat = "None")
+}
+
+sot <- sot %>%
+  mutate(
+    pops_median = apply(cbind(`POPS Diagnosis Versa Score 1`,
+                              `POPS Diagnosis Versa Score 2`,
+                              `POPS Diagnosis Versa Score 3`), 1,
+                        function(x) median(x, na.rm = TRUE)),
+    util_median = apply(cbind(`Clinical Utility Versa Score 1`,
+                              `Clinical Utility Versa Score 2`,
+                              `Clinical Utility Versa Score 3`), 1,
+                        function(x) median(x, na.rm = TRUE)),
+    utility_outcome   = as.integer(`Any Positive Impact` == "Yes"),
+    has_pops_detected = grepl("(POPS)", `Organism Types`, fixed = TRUE)
+  ) %>%
+  rowwise() %>%
+  mutate(
+    pops_dx_info       = list(get_pops_diagnosis_info(c(
+      `Diagnosis 1`, `Diagnosis 2`, `Diagnosis 3`, `Diagnosis 4`, `Diagnosis 5`
+    ))),
+    has_pops_diagnosis = pops_dx_info$has_pops,
+    pops_dx_category   = pops_dx_info$cat
+  ) %>%
+  ungroup() %>%
+  select(-pops_dx_info) %>%
+  mutate(
+    pops_outcome = as.integer(has_pops_diagnosis)
+  )
+
+cat("=== POPS DIAGNOSIS COUNT (new outcome definition) ===\n")
+cat("Full cohort (n=145):           ", sum(sot$pops_outcome == 1, na.rm = TRUE),
+    "patients with POPS diagnosis\n")
+cat("Excluding prompt-eng (SOT57,59,60,61): ",
+    sum(sot$pops_outcome == 1 & !sot$`Patient ID` %in% pops_eng_ids, na.rm = TRUE), "\n")
+cat("Excluding prompt-eng + missing pops_median (GPT-4 cohort): ",
+    sum(sot$pops_outcome == 1 & !sot$`Patient ID` %in% pops_eng_ids &
+          !is.na(sot$pops_median), na.rm = TRUE), "\n\n")
+
+# Panel A: POPS prompt -> POPS DIAGNOSIS outcome
+# Exclude POPS prompt engineering + patients with no POPS Versa score
+sot_pops <- sot %>%
+  filter(!`Patient ID` %in% pops_eng_ids,
+         !is.na(pops_median))
+
+# Panel B: POPS prompt -> utility outcome — also exclude uninterpretable
+sot_util_pops <- sot %>%
+  filter(!`Patient ID` %in% pops_eng_ids,
+         !`Patient ID` %in% uninterpretable_ids,
+         !is.na(pops_median))
+
+# Supp Fig 3: utility prompt -> utility outcome — exclude utility prompt engineering + uninterpretable
+sot_util_new <- sot %>%
+  filter(!`Patient ID` %in% util_eng_ids,
+         !`Patient ID` %in% uninterpretable_ids,
+         !is.na(util_median))
+
+cat("Panel A (POPS prompt -> POPS dx): n =", nrow(sot_pops), "\n")
+cat("Panel B (POPS prompt -> utility): n =", nrow(sot_util_pops), "\n")
+cat("Supp Fig 3 (utility prompt -> utility): n =", nrow(sot_util_new), "\n")
+
+# ============================================================================
+# POPS CATEGORY HELPER — used by Panel B / Supp Fig 3 (mNGS-detection based)
+# Panel A now uses the diagnosis-based category (pops_dx_category) directly.
+# ============================================================================
+get_pops_category <- function(org_types) {
+  if (grepl("Mycobacteria \\(POPS\\)", org_types)) return("Mycobacteria")
+  if (grepl("Fungi \\(POPS\\)",        org_types)) return("Fungi")
+  if (grepl("Parasite \\(POPS\\)",     org_types)) return("Parasites")
+  if (grepl("DNA virus \\(POPS\\)",    org_types)) return("Viruses")
+  if (grepl("Bacteria \\(POPS\\)",     org_types)) return("Bacteria")
+  return("None")
+}
+
+# Panel A: dot color reflects POPS DIAGNOSIS category (not what mNGS detected),
+# so patients whose POPS diagnosis was made by CMT alone still get the
+# appropriate color.
+sot_pops <- sot_pops %>%
+  mutate(
+    pops_cat = if_else(pops_outcome == 1, pops_dx_category, "None")
+  )
+
+sot_util_pops <- sot_util_pops %>%
+  rowwise() %>%
+  mutate(
+    utility_cat = if_else(has_pops_detected,
+                          get_pops_category(as.character(`Organism Types`)),
+                          "None")
+  ) %>% ungroup()
+
+sot_util_new <- sot_util_new %>%
+  rowwise() %>%
+  mutate(
+    utility_cat = if_else(has_pops_detected,
+                          get_pops_category(as.character(`Organism Types`)),
+                          "None")
+  ) %>% ungroup()
+
+# ============================================================================
+# COLOR PALETTES
+# ============================================================================
+category_colors_fig3 <- c(
+  "Fungi"        = "#9B30D0",
+  "Bacteria"     = "#3A8EE6",
+  "Viruses"      = "#F4A736",
+  "Mycobacteria" = "#D62728",
+  "Parasites"    = "#33A02C",
+  "None"         = "#EEEEEE"
+)
+
+dot_outline_colors <- c(
+  "Fungi"        = "#9B30D0",
+  "Bacteria"     = "#3A8EE6",
+  "Viruses"      = "#F4A736",
+  "Mycobacteria" = "#D62728",
+  "Parasites"    = "#33A02C",
+  "None"         = "#333333"
+)
+
+category_order <- c("Fungi", "Bacteria", "Viruses", "Mycobacteria", "Parasites", "None")
+
+# ============================================================================
+# VIOLIN BUILDER FUNCTION
+# ============================================================================
+make_violin <- function(data, score_col, outcome_col, cat_col,
+                        neg_label, pos_label, x_label, panel_label,
+                        legend = FALSE) {
+  
+  pos_scores <- data[[score_col]][data[[outcome_col]] == 1]
+  neg_scores <- data[[score_col]][data[[outcome_col]] == 0]
+  p_val      <- wilcox.test(pos_scores, neg_scores)$p.value
+  p_str      <- if (p_val < 0.001) "P < 0.001" else sprintf("P = %.3f", p_val)
+  
+  roc_obj <- roc(data[[outcome_col]], data[[score_col]],
+                 quiet = TRUE, direction = "<")
+  auc_val  <- as.numeric(auc(roc_obj))
+  auc_ci   <- as.numeric(ci.auc(roc_obj, method = "delong"))  # c(lower, auc, upper)
+  cat(sprintf("%s: n=%d, pos=%d, neg=%d, AUC=%.3f (95%% CI %.3f\u2013%.3f), p=%.4f\n",
+              panel_label, nrow(data), sum(data[[outcome_col]]==1),
+              sum(data[[outcome_col]]==0), auc_val, auc_ci[1], auc_ci[3], p_val))
+  
+  plot_data <- data %>%
+    mutate(
+      group   = factor(if_else(.data[[outcome_col]] == 1, pos_label, neg_label),
+                       levels = c(neg_label, pos_label)),
+      dot_cat = factor(.data[[cat_col]], levels = category_order)
+    )
+  
+  p <- ggplot(plot_data, aes(x = group, y = .data[[score_col]])) +
+    geom_violin(fill = "#CCCCCC", color = "#AAAAAA", alpha = 0.5, trim = FALSE) +
+    geom_jitter(aes(fill = dot_cat, color = dot_cat),
+                width = 0.12, size = 2.2, alpha = 0.85, shape = 21, stroke = 0.8) +
+    stat_summary(fun = median, geom = "crossbar",
+                 width = 0.4, fatten = 1.5,
+                 color = "#333333", fill = NA, linewidth = 0.6) +
+    annotate("segment", x = 1, xend = 2, y = 108, yend = 108,
+             color = "#333333", linewidth = 0.5) +
+    annotate("segment", x = 1, xend = 1, y = 108, yend = 105,
+             color = "#333333", linewidth = 0.5) +
+    annotate("segment", x = 2, xend = 2, y = 108, yend = 105,
+             color = "#333333", linewidth = 0.5) +
+    annotate("text", x = 1.5, y = 112, label = p_str,
+             fontface = "italic", size = 3.2, color = "#333333") +
+    scale_fill_manual(values  = category_colors_fig3, breaks = category_order,
+                      labels  = c("Fungi","Bacteria","Viruses","Mycobacteria",
+                                  "Parasites","No POPS organism"),
+                      name    = "POPS Category") +
+    scale_color_manual(values = dot_outline_colors, breaks = category_order,
+                       labels = c("Fungi","Bacteria","Viruses","Mycobacteria",
+                                  "Parasites","No POPS organism"),
+                       name   = "POPS Category") +
+    scale_y_continuous(limits = c(0, 115), breaks = seq(0, 100, by = 10),
+                       expand = c(0, 0)) +
+    labs(x = x_label, y = "Median GPT-4 Percentage Assigned",
+         title = panel_label) +
+    theme_minimal(base_size = 11) +
+    theme(
+      plot.title         = element_text(face = "bold", size = 13),
+      axis.text.x        = element_text(size = 10, face = "bold"),
+      axis.text.y        = element_text(size = 9),
+      axis.title         = element_text(size = 10),
+      panel.grid.minor   = element_blank(),
+      panel.grid.major.x = element_blank(),
+      legend.position    = if (legend) "right" else "none",
+      legend.title       = element_text(size = 9, face = "bold"),
+      legend.text        = element_text(size = 9),
+      plot.margin        = margin(10, 10, 10, 10)
+    )
+  p
+}
+
+# ============================================================================
+# BUILD PANELS
+# ============================================================================
+set.seed(42)
+panel_a_fig3 <- make_violin(sot_pops, "pops_median", "pops_outcome", "pops_cat",
+                            "No POPS Diagnosis", ">=1 POPS Diagnosis",
+                            "Final Microbiological Diagnosis", "A", legend = FALSE)
+
+set.seed(42)
+panel_b_fig3 <- make_violin(sot_util_pops, "pops_median", "utility_outcome", "utility_cat",
+                            "Negative/Neutral", "Positive",
+                            "Clinical Impact", "B", legend = TRUE)
+
+set.seed(42)
+supp_panel_fig3 <- make_violin(sot_util_new, "util_median", "utility_outcome", "utility_cat",
+                               "Negative/Neutral", "Positive",
+                               "Clinical Impact", "A", legend = TRUE)
+
+# ============================================================================
+# FIGURE 3: A + B
+# ============================================================================
+legend_plot_fig3    <- cowplot::get_legend(panel_b_fig3)
+panel_b_no_legend   <- panel_b_fig3 + theme(legend.position = "none")
+
+figure3 <- plot_grid(
+  panel_a_fig3, panel_b_no_legend, legend_plot_fig3,
+  ncol       = 3,
+  rel_widths = c(1, 1, 0.35),
+  align      = "h",
+  axis       = "tb"
+)
+
+ggsave("Outputs/Figure3_2panel.pdf", figure3, width = 9, height = 5, units = "in")
+ggsave("Outputs/Figure3_2panel.svg", figure3, width = 9, height = 5, units = "in",
+       device = svglite::svglite)
+cat("Saved: Figure3_2panel\n")
+
+# ============================================================================
+# SUPPLEMENTARY FIGURE 3: Utility prompt -> utility outcome
+# ============================================================================
+legend_supp     <- cowplot::get_legend(supp_panel_fig3)
+supp_no_legend  <- supp_panel_fig3 + theme(legend.position = "none")
+
+supp_fig3 <- plot_grid(
+  supp_no_legend, legend_supp,
+  ncol       = 2,
+  rel_widths = c(1, 0.35),
+  align      = "h",
+  axis       = "tb"
+)
+
+ggsave("Outputs/SuppFig3_utility_prompt.pdf", supp_fig3, width = 5.5, height = 5, units = "in")
+ggsave("Outputs/SuppFig3_utility_prompt.svg", supp_fig3, width = 5.5, height = 5, units = "in",
+       device = svglite::svglite)
+cat("Saved: SuppFig3_utility_prompt\n")
+
+# =============================================================================
+# FIGURE 4: DIAGNOSIS LOLLIPOP PLOT
+# Uses all 145 patients (diagnosis accuracy, not clinical impact)
+# =============================================================================
+sot <- read.csv("Input/SOT_pub_dataset.csv", check.names = TRUE)
+
+lollipop_colors <- c(
+  "Bacteria_mNGS only"                   = "#0D3B7A",
+  "Bacteria_mNGS first"                  = "#0D3B7A",
+  "Bacteria_CMT first or simultaneous"   = "#0D3B7A",
+  "Bacteria_CMT only"                    = "#E8F4FF",
+  "Fungi_mNGS only"                      = "#4A0070",
+  "Fungi_mNGS first"                     = "#4A0070",
+  "Fungi_CMT first or simultaneous"      = "#4A0070",
+  "Fungi_CMT only"                       = "#F5E8FF",
+  "Mycobacteria_mNGS only"               = "#7A0000",
+  "Mycobacteria_mNGS first"              = "#7A0000",
+  "Mycobacteria_CMT first or simultaneous" = "#7A0000",
+  "Mycobacteria_CMT only"                = "#FFE8E8",
+  "Viruses_mNGS only"                    = "#7A4500",
+  "Viruses_mNGS first"                   = "#7A4500",
+  "Viruses_CMT first or simultaneous"    = "#7A4500",
+  "Viruses_CMT only"                     = "#FFF5E0",
+  "Parasites_mNGS only"                  = "#1A4A00",
+  "Parasites_mNGS first"                 = "#1A4A00",
+  "Parasites_CMT first or simultaneous"  = "#1A4A00",
+  "Parasites_CMT only"                   = "#E8FFE8"
+)
+
+cat_levels <- c("Fungi", "Viruses", "Bacteria", "Mycobacteria", "Parasites")
+
+cat_colors <- c(
+  "Bacteria"     = "#3A8EE6",
+  "Mycobacteria" = "#D62728",
+  "Fungi"        = "#9B30D0",
+  "Viruses"      = "#F4A736",
+  "Parasites"    = "#33A02C"
+)
+
+desired_order  <- c("mNGS only", "mNGS first", "CMT first or simultaneous", "CMT only")
+method_display <- desired_order
+
+clean_diagnosis_name <- function(dx) {
+  if (is.na(dx) || trimws(dx) == "") return(NA_character_)
+  dx <- trimws(dx)
+  if (grepl("^Mycobacterium", dx, ignore.case = TRUE)) {
+    parts <- strsplit(dx, " ")[[1]]
+    if (length(parts) >= 2) return(paste0("M. ", tools::toTitleCase(tolower(parts[2]))))
+    return("Mycobacterium spp.")
+  }
+  if (grepl("non.tuberculous|NTM", dx, ignore.case = TRUE)) return("Non-tuberculous Mycobacteria")
+  if (grepl("^Staphylococcus aureus",    dx, ignore.case = TRUE)) return("Staphylococcus aureus")
+  if (grepl("^Staphylococcus",           dx, ignore.case = TRUE)) return("Staphylococcus spp.")
+  if (grepl("^Streptococcus pneumoniae", dx, ignore.case = TRUE)) return("Streptococcus pneumoniae")
+  if (grepl("^Streptococcus pyogenes",   dx, ignore.case = TRUE)) return("Streptococcus pyogenes")
+  if (grepl("^Streptococcus",            dx, ignore.case = TRUE)) return("Streptococcus spp.")
+  if (grepl("^Pseudomonas aeruginosa",   dx, ignore.case = TRUE)) return("Pseudomonas aeruginosa")
+  if (grepl("^Pseudomonas",              dx, ignore.case = TRUE)) return("Pseudomonas spp.")
+  if (grepl("^Mycoplasma", dx, ignore.case = TRUE)) return("Mycoplasma spp.")
+  first_word <- strsplit(dx, " ")[[1]][1]
+  tools::toTitleCase(tolower(first_word))
+}
+
+dx_long <- sot %>%
+  select(Patient.ID,
+         Diagnosis.1, Diagnosis.1.Method,
+         Diagnosis.2, Diagnosis.2.Method,
+         Diagnosis.3, Diagnosis.3.Method,
+         Diagnosis.4, Diagnosis.4.Method,
+         Diagnosis.5, Diagnosis.5.Method) %>%
+  rename(
+    pid = Patient.ID,
+    dx1 = Diagnosis.1, m1 = Diagnosis.1.Method,
+    dx2 = Diagnosis.2, m2 = Diagnosis.2.Method,
+    dx3 = Diagnosis.3, m3 = Diagnosis.3.Method,
+    dx4 = Diagnosis.4, m4 = Diagnosis.4.Method,
+    dx5 = Diagnosis.5, m5 = Diagnosis.5.Method
+  ) %>%
+  pivot_longer(
+    cols      = c(dx1, dx2, dx3, dx4, dx5),
+    names_to  = "dx_num",
+    values_to = "diagnosis_raw"
+  ) %>%
+  mutate(method_raw = case_when(
+    dx_num == "dx1" ~ m1, dx_num == "dx2" ~ m2, dx_num == "dx3" ~ m3,
+    dx_num == "dx4" ~ m4, dx_num == "dx5" ~ m5
+  )) %>%
+  select(-m1, -m2, -m3, -m4, -m5) %>%
+  filter(!is.na(diagnosis_raw) & trimws(diagnosis_raw) != "") %>%
+  filter(!grepl("st.*louis", diagnosis_raw, ignore.case = TRUE)) %>%
+  mutate(
+    diagnosis_raw   = trimws(diagnosis_raw),
+    diagnosis_clean = case_when(
+      grepl("saksenaea|^mucor|^rhizopus", diagnosis_raw, ignore.case = TRUE) ~ "Mucormycosis",
+      grepl("^CMV$|^cytomegalovirus",       diagnosis_raw, ignore.case = TRUE) ~ "CMV",
+      grepl("epstein|^EBV",                 diagnosis_raw, ignore.case = TRUE) ~ "EBV",
+      grepl("HSV.?1|HSV1",                  diagnosis_raw, ignore.case = TRUE) ~ "HSV-1",
+      grepl("HSV.?2|HSV2",                  diagnosis_raw, ignore.case = TRUE) ~ "HSV-2",
+      grepl("sars.cov|covid",               diagnosis_raw, ignore.case = TRUE) ~ "SARS-CoV-2",
+      grepl("^RSV$|respiratory syncytial",  diagnosis_raw, ignore.case = TRUE) ~ "RSV",
+      grepl("parvovirus",                   diagnosis_raw, ignore.case = TRUE) ~ "Parvovirus B19",
+      grepl("parainfluenza",                diagnosis_raw, ignore.case = TRUE) ~ "Parainfluenza",
+      grepl("rhinovirus",                   diagnosis_raw, ignore.case = TRUE) ~ "Rhinovirus",
+      grepl("adenovirus",                   diagnosis_raw, ignore.case = TRUE) ~ "Adenovirus",
+      grepl("lomentospora|scedosporium",    diagnosis_raw, ignore.case = TRUE) ~ "Lomentospora/Scedosporium",
+      grepl("^Actinetobacter|^Acinetobacter", diagnosis_raw, ignore.case = TRUE) ~ "Acinetobacter",
+      # FIX: catches both "Coccidioides" and misspelled "Coccidiodes"
+      grepl("^Coccidi",                     diagnosis_raw, ignore.case = TRUE) ~ "Coccidioides",
+      TRUE ~ sapply(diagnosis_raw, clean_diagnosis_name)
+    ),
+    diagnosis_clean = case_when(
+      grepl("^M\\.", diagnosis_clean) &
+        !grepl("tuberculosis", diagnosis_raw, ignore.case = TRUE) ~ "Mycobacteria (Non-TB)",
+      TRUE ~ diagnosis_clean
+    ),
+    method = case_when(
+      grepl("mNGS only",               method_raw, ignore.case = TRUE) ~ "mNGS only",
+      grepl("mNGS first",              method_raw, ignore.case = TRUE) ~ "mNGS first",
+      grepl("simultaneous",            method_raw, ignore.case = TRUE) ~ "CMT first or simultaneous",
+      grepl("CMT first",               method_raw, ignore.case = TRUE) ~ "CMT first or simultaneous",
+      grepl("CMT only",                method_raw, ignore.case = TRUE) ~ "CMT only",
+      TRUE ~ NA_character_
+    ),
+    category = case_when(
+      grepl("^Coccidi",        diagnosis_raw, ignore.case = TRUE)  ~ "Fungi",
+      grepl("^M\\.|^Mycobacteria", diagnosis_clean)                ~ "Mycobacteria",
+      grepl("^CMV$|^EBV$|^HSV|^SARS|^RSV$|rhinovirus|adeno|parvovirus|parainfluenza",
+            diagnosis_clean, ignore.case = TRUE)                   ~ "Viruses",
+      grepl("^Acinetobacter|^Actinetobacter", diagnosis_raw, ignore.case = TRUE) ~ "Bacteria",
+      grepl("^Phaeoacremonium|^Scedosporium|^Neoconidiobolus|lomentospora",
+            diagnosis_raw, ignore.case = TRUE)                     ~ "Fungi",
+      TRUE ~ sapply(diagnosis_raw, categorize_organism)
+    )
+  ) %>%
+  filter(!is.na(diagnosis_clean), !is.na(method), !is.na(category))
+
+cat("=== DIAGNOSIS EXTRACTION SUMMARY ===\n")
+cat("Total diagnoses:", nrow(dx_long), "\n")
+cat("Unique organisms:", n_distinct(dx_long$diagnosis_clean), "\n\n")
+cat("Method distribution:\n");   print(table(dx_long$method))
+cat("\nCategory distribution:\n"); print(table(dx_long$category))
+
+plot_data_lollipop <- dx_long %>%
+  group_by(category, diagnosis_clean, method) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  complete(
+    nesting(category, diagnosis_clean),
+    method = desired_order,
+    fill   = list(n = 0)
+  ) %>%
+  group_by(category, diagnosis_clean) %>%
+  mutate(total = sum(n)) %>%
+  ungroup() %>%
+  mutate(
+    method   = factor(as.character(method), levels = rev(desired_order)),
+    category = factor(category, levels = cat_levels),
+    fill_key = paste0(category, "_", method)
+  )
+
+y_order <- c()
+for (cat in cat_levels) {
+  orgs <- plot_data_lollipop %>%
+    filter(category == cat) %>%
+    select(diagnosis_clean, total) %>%
+    distinct() %>%
+    arrange(desc(total)) %>%
+    pull(diagnosis_clean)
+  y_order <- c(y_order, orgs)
+}
+
+real_levels_ordered <- y_order
+n_orgs              <- length(real_levels_ordered)
+org_y_pos           <- setNames(seq(1, n_orgs), real_levels_ordered)
+
+cat_positions_lollipop <- lapply(cat_levels, function(cat) {
+  orgs      <- plot_data_lollipop %>% filter(category == cat) %>% pull(diagnosis_clean) %>% unique()
+  positions <- org_y_pos[orgs]
+  positions[!is.na(positions)]
+})
+names(cat_positions_lollipop) <- cat_levels
+
+separator_y_lollipop <- sapply(cat_levels[cat_levels != "Parasites"], function(cat) {
+  max(cat_positions_lollipop[[cat]]) + 0.5
+})
+
+cat_label_pos_lollipop <- data.frame(
+  category = cat_levels,
+  y        = sapply(cat_levels, function(cat) mean(cat_positions_lollipop[[cat]]))) %>%
+  mutate(category = factor(category, levels = cat_levels))
+
+plot_data_manual <- plot_data_lollipop %>%
+  mutate(
+    method_order = case_when(
+      as.character(method) == "mNGS only"                   ~ 1,
+      as.character(method) == "mNGS first"                  ~ 2,
+      as.character(method) == "CMT first or simultaneous"   ~ 3,
+      as.character(method) == "CMT only"                    ~ 4
+    ),
+    y_pos    = org_y_pos[as.character(diagnosis_clean)],
+    fill_key = paste0(category, "_", as.character(method))
+  ) %>%
+  filter(!is.na(y_pos)) %>%
+  arrange(diagnosis_clean, method_order) %>%
+  group_by(diagnosis_clean) %>%
+  mutate(xmax = cumsum(n), xmin = cumsum(n) - n) %>%
+  ungroup()
+
+max_n <- max(plot_data_manual$xmax, na.rm = TRUE)
+
+figure4_lollipop <- ggplot(plot_data_manual) +
+  geom_rect_pattern(
+    aes(xmin = xmin, xmax = xmax,
+        ymin = y_pos - 0.4, ymax = y_pos + 0.4,
+        fill = fill_key, pattern = factor(method_order)),
+    color = "black", linewidth = 0.2,
+    pattern_fill = "white", pattern_colour = "white",
+    pattern_density = 0.15, pattern_spacing = 0.015, pattern_angle = 45
+  ) +
+  geom_segment(
+    data = data.frame(yint = separator_y_lollipop),
+    aes(x = -Inf, xend = Inf, y = yint, yend = yint),
+    color = "gray60", linewidth = 0.5, linetype = "dashed", inherit.aes = FALSE
+  ) +
+  annotate("text",
+           x = max_n * 1.06, y = cat_label_pos_lollipop$y,
+           label = as.character(cat_label_pos_lollipop$category),
+           hjust = 0, fontface = "bold.italic", size = 3.5,
+           color = cat_colors[as.character(cat_label_pos_lollipop$category)]) +
+  scale_fill_manual(values = lollipop_colors, na.value = "transparent", guide = "none") +
+  ggpattern::scale_pattern_manual(
+    values = c("1" = "none", "2" = "stripe", "3" = "crosshatch", "4" = "none"),
+    guide = "none"
+  ) +
+  
+  scale_y_continuous(
+    breaks = seq_along(real_levels_ordered),
+    labels = real_levels_ordered,
+    trans  = "reverse",
+    expand = expansion(mult = c(0.02, 0.01))
+  ) +
+  scale_x_continuous(breaks = 0:max_n, expand = expansion(mult = c(0, 0.05))) +
+  annotate("rect",
+           xmin = c(0, 2.5, 5, 8),    xmax = c(2, 4.5, 7.5, 10),
+           ymin = -1.8, ymax = -1.2,
+           fill  = c("#222222", "#222222", "#222222", "#EEEEEE"),
+           color = "black", linewidth = 0.2) +
+  annotate("text", x = c(1, 3.5, 6.25, 9), y = -2.2,
+           label = method_display, hjust = 0.5, size = 3) +
+  annotate("text", x = -0.5, y = -1.5,
+           label = "Detection method:", hjust = 1, size = 3, fontface = "bold") +
+  labs(x = "Number of patients", y = "") +
+  theme_minimal() +
+  theme(
+    axis.text.y        = element_text(face = "italic", size = 10),
+    axis.text.x        = element_text(size = 9),
+    axis.title.x       = element_text(size = 10),
+    legend.position    = "none",
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor   = element_blank(),
+    plot.margin        = margin(10, 100, 10, 10)
+  ) +
+  coord_cartesian(clip = "off", ylim = c(n_orgs + 0.5, -3))
+
+n_rows      <- n_orgs
+plot_height <- max(10, n_rows * 0.32 + 2)
+print(figure4_lollipop)
+ggsave("Outputs/SOT_figure4_lollipop.pdf", figure4_lollipop,
+       width = 9, height = plot_height, units = "in")
+ggsave("Outputs/SOT_figure4_lollipop.svg", figure4_lollipop,
+       width = 9, height = plot_height, units = "in",
+       device = svglite::svglite)
+
+# =============================================================================
+# FIGURE 5: MORTALITY BY PATHOGEN COUNT
+# Uses all 145 patients
+# =============================================================================
+sot <- read.csv("Input/SOT_pub_dataset.csv", check.names = FALSE)
+
+mortality_data <- sot %>%
+  mutate(
+    died = case_when(
+      `Survived Index Hospitalization` == "No"  ~ 1,
+      `30-day Survival` == "No"                 ~ 1,
+      `30-day Survival` == "Yes"                ~ 0,
+      `Survived Index Hospitalization` == "Yes" ~ 0,
+      TRUE                                      ~ NA_real_
+    )
+  )
+
+cat("=== MORTALITY SUMMARY ===\n")
+cat("Total patients:", nrow(mortality_data), "\n")
+cat("Died:", sum(mortality_data$died == 1, na.rm = TRUE),
+    "(", round(100 * mean(mortality_data$died == 1, na.rm = TRUE), 1), "%)\n")
+cat("Survived:", sum(mortality_data$died == 0, na.rm = TRUE), "\n")
+cat("Missing:", sum(is.na(mortality_data$died)), "\n")
+
+# sot_long_unique uses Patient.ID (check.names=TRUE column naming);
+# mortality_data uses `Patient ID` (check.names=FALSE). Align here.
+pathogen_counts <- sot_long_unique %>%
+  group_by(`Patient ID`) %>%
+  summarise(n_pathogens = n_distinct(organism_clean), .groups = "drop")
+
+count_data <- mortality_data %>%
+  select(`Patient ID`, died) %>%
+  filter(!is.na(died)) %>%
+  left_join(pathogen_counts, by = "Patient ID") %>%
+  mutate(
+    n_pathogens    = ifelse(is.na(n_pathogens), 0, n_pathogens),
+    pathogen_label = case_when(
+      n_pathogens == 0 ~ "0",
+      n_pathogens == 1 ~ "1",
+      n_pathogens == 2 ~ "2",
+      n_pathogens >= 3 ~ "3+",
+      TRUE             ~ as.character(n_pathogens)
+    ),
+    pathogen_label = factor(pathogen_label, levels = c("0", "1", "2", "3+"))
+  )
+
+model_count <- glm(died ~ n_pathogens, data = count_data, family = binomial())
+or_count    <- exp(coef(model_count)["n_pathogens"])
+p_count     <- summary(model_count)$coefficients["n_pathogens", "Pr(>|z|)"]
+p_fmt       <- ifelse(p_count < 0.001, "P < 0.001", paste0("P = ", sprintf("%.3f", p_count)))
+
+count_summary <- count_data %>%
+  group_by(pathogen_label) %>%
+  summarise(n_patients = n(), n_died = sum(died), mort_rate = mean(died),
+            .groups = "drop")
+
+cat("\n=== MORTALITY BY PATHOGEN COUNT ===\n")
+print(count_summary)
+cat(sprintf("\nOR per additional pathogen: %.2f, %s\n", or_count, p_fmt))
+
+grey_fills <- c("0" = "#CCCCCC", "1" = "#999999", "2" = "#555555", "3+" = "#111111")
+annot_label <- sprintf("OR = %.2f per additional organism\n%s", or_count, p_fmt)
+
+figure5 <- ggplot(count_summary, aes(x = pathogen_label, y = mort_rate,
+                                     fill = pathogen_label)) +
+  geom_bar(stat = "identity", width = 0.7,
+           color = "black", linewidth = 0.3) +
+  geom_text(aes(label = paste0(n_died, "/", n_patients, "\n",
+                               round(mort_rate * 100, 1), "%")),
+            vjust = -0.4, size = 3.2, color = "black") +
+  annotate("text",
+           x = 3.6, y = max(count_summary$mort_rate) * 1.25,
+           label = annot_label,
+           hjust = 1, vjust = 1, size = 3.2,
+           fontface = "italic", color = "gray30") +
+  scale_fill_manual(values = grey_fills, guide = "none") +
+  scale_y_continuous(
+    limits = c(0, max(count_summary$mort_rate) * 1.4),
+    labels = scales::percent
+  ) +
+  labs(x = "Number of organisms reported",
+       y = "Mortality rate") +
+  forest_theme +
+  theme(
+    axis.text.x        = element_text(size = 10),
+    axis.text.y        = element_text(size = 9),
+    axis.title         = element_text(size = 10),
+    panel.grid.major.x = element_blank()
+  )
+
+ggsave("Outputs/Figure5_mortality_pathogen_count.svg", figure5,
+       width = 7, height = 7, units = "cm", device = svglite::svglite)
+ggsave("Outputs/Figure5_mortality_pathogen_count.pdf", figure5,
+       width = 7, height = 7, units = "cm")
+cat("Saved: Figure5_mortality_pathogen_count\n")
+
+# =============================================================================
+# SUPPLEMENTARY MORTALITY FIGURES
+# Uses all 145 patients (sot_long_unique, not _141)
+# =============================================================================
+mortality_organisms <- sot_long_unique %>%
+  left_join(
+    mortality_data %>% select(`Patient ID`, died) %>%
+      rename(`Patient ID` = `Patient ID`),
+    by = "Patient ID"
+  ) %>%
+  filter(!is.na(died))
+
+mortality_unique <- mortality_organisms %>%
+  group_by(`Patient ID`, organism_clean, category, died) %>%
+  slice(1) %>%
+  ungroup()
+
+organism_counts <- mortality_unique %>%
+  count(organism_clean) %>%
+  filter(n >= 3) %>%
+  pull(organism_clean)
+
+calculate_or_mortality <- function(org_name, organism_data, mortality_df) {
+  patients_with_org <- organism_data %>%
+    filter(organism_clean == org_name) %>%
+    pull(`Patient ID`) %>% unique()
+  df <- mortality_df %>%
+    filter(!is.na(died)) %>%
+    mutate(has_org = as.integer(`Patient ID` %in% patients_with_org))
+  n_total <- sum(df$has_org)
+  n_died  <- sum(df$has_org == 1 & df$died == 1)
+  tryCatch({
+    ct <- table(df$has_org, df$died)
+    if (nrow(ct) < 2 | ncol(ct) < 2)
+      return(tibble(OR = NA, lower_CI = NA, upper_CI = NA,
+                    p_value = NA, n_patients = n_total, n_died = n_died))
+    ft <- fisher.test(ct)
+    tibble(OR = ft$estimate, lower_CI = ft$conf.int[1], upper_CI = ft$conf.int[2],
+           p_value = ft$p.value, n_patients = n_total, n_died = n_died)
+  }, error = function(e)
+    tibble(OR = NA, lower_CI = NA, upper_CI = NA,
+           p_value = NA, n_patients = n_total, n_died = n_died))
+}
+
+mortality_results_raw <- tibble(organism_clean = organism_counts) %>%
+  rowwise() %>%
+  mutate(
+    stats    = list(calculate_or_mortality(organism_clean, mortality_unique, mortality_data)),
+    category = categorize_organism(organism_clean)
+  ) %>%
+  unnest(stats) %>%
+  ungroup() %>%
+  rename(p_value_raw = p_value)
+
+mortality_results <- mortality_results_raw %>%
+  mutate(
+    p_value_adj    = p.adjust(p_value_raw, method = "BH"),
+    p_label = case_when(
+      p_value_adj < 0.001 ~ "q<0.001*",
+      p_value_adj < 0.01  ~ paste0("q=", sprintf("%.3f", p_value_adj), "*"),
+      p_value_adj < 0.1   ~ paste0("q=", sprintf("%.2f",  p_value_adj), "*"),
+      TRUE                ~ "NS"),
+    OR_display       = case_when(is.infinite(OR) & OR > 0 ~ 60, OR < 0.1 | OR == 0 ~ 0.1, TRUE ~ OR),
+    OR_lower_display = case_when(is.infinite(lower_CI) | lower_CI < 0.1 ~ 0.1, TRUE ~ lower_CI),
+    OR_upper_display = case_when(is.infinite(upper_CI) | upper_CI > 60 ~ 60, TRUE ~ upper_CI),
+    fill_color       = ifelse(p_value_adj < 0.1, as.character(category), "white")
+  ) %>%
+  arrange(OR_display) %>%
+  mutate(organism_clean = factor(organism_clean, levels = organism_clean))
+
+n_organisms_mort <- nrow(mortality_results)
+
+supp_panel_a <- ggplot(mortality_results,
+                       aes(y = organism_clean, x = OR_display, color = category)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "gray50", linewidth = 0.8) +
+  geom_errorbarh(aes(xmin = OR_lower_display, xmax = OR_upper_display),
+                 height = 0.2, linewidth = 0.4, alpha = 0.5) +
+  geom_point(aes(size = n_patients, fill = fill_color), shape = 21, stroke = 1.5) +
+  geom_text(aes(x = OR_upper_display, label = p_label),
+            hjust = -0.15, size = 2.8, fontface = "italic") +
+  annotate("segment", x = 0.55, xend = 0.15,
+           y = n_organisms_mort + 1.5, yend = n_organisms_mort + 1.5,
+           arrow = arrow(length = unit(0.3, "cm"), type = "closed"),
+           color = "gray30", linewidth = 1) +
+  annotate("text", x = 0.3, y = n_organisms_mort + 2.2,
+           label = "Lower mortality", hjust = 0.5, size = 3,
+           fontface = "bold", color = "gray30") +
+  annotate("segment", x = 1.8, xend = 6,
+           y = n_organisms_mort + 1.5, yend = n_organisms_mort + 1.5,
+           arrow = arrow(length = unit(0.3, "cm"), type = "closed"),
+           color = "gray30", linewidth = 1) +
+  annotate("text", x = 3.5, y = n_organisms_mort + 2.2,
+           label = "Higher mortality", hjust = 0.5, size = 3,
+           fontface = "bold", color = "gray30") +
+  scale_color_manual(values = category_colors) +
+  scale_fill_manual(values = c(category_colors, "white" = "white"), guide = "none") +
+  scale_size_continuous(range = c(3, 14)) +
+  scale_x_continuous(
+    trans  = "log10",
+    breaks = c(0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 60),
+    labels = c("0.1", "0.2", "0.5", "1", "2", "5", "10", "20", ">20"),
+    limits = c(0.1, 60)) +
+  coord_cartesian(ylim = c(0.5, n_organisms_mort + 3), clip = "off") +
+  labs(x = "Odds Ratio (log scale)", y = "", title = "A") +
+  forest_theme +
+  theme(plot.margin = margin(5, 60, 5, 5),
+        plot.title  = element_text(face = "bold", size = 12))
+
+# Panel C (category detail) — uses all 145 via mortality_unique
+mortality_unique_detail <- mortality_unique %>%
+  filter(!is.na(category_detail), category_detail != "POPS Parasites")
+
+calc_or_mortality_detail <- function(cat_name, organism_data, mortality_df) {
+  patients_with_cat <- organism_data %>%
+    filter(category_detail == cat_name) %>%
+    pull(`Patient ID`) %>% unique()
+  df <- mortality_df %>%
+    filter(!is.na(died)) %>%
+    mutate(has_cat = as.integer(`Patient ID` %in% patients_with_cat))
+  n_total <- sum(df$has_cat)
+  n_died  <- sum(df$has_cat == 1 & df$died == 1)
+  tryCatch({
+    ct <- table(df$has_cat, df$died)
+    if (nrow(ct) < 2 | ncol(ct) < 2)
+      return(tibble(OR = NA, lower_CI = NA, upper_CI = NA,
+                    p_value = NA, n_patients = n_total, n_died = n_died))
+    ft <- fisher.test(ct)
+    tibble(OR = ft$estimate, lower_CI = ft$conf.int[1], upper_CI = ft$conf.int[2],
+           p_value = ft$p.value, n_patients = n_total, n_died = n_died)
+  }, error = function(e)
+    tibble(OR = NA, lower_CI = NA, upper_CI = NA,
+           p_value = NA, n_patients = n_total, n_died = n_died))
+}
+
+detail_categories <- mortality_unique_detail %>%
+  count(category_detail) %>% filter(n >= 1) %>% pull(category_detail)
+
+cat("\nCategory detail distribution in mortality data:\n")
+print(mortality_unique_detail %>% count(category_detail))
+
+detail_mortality_results_raw <- tibble(category_detail = detail_categories) %>%
+  rowwise() %>%
+  mutate(stats = list(calc_or_mortality_detail(category_detail,
+                                               mortality_unique_detail,
+                                               mortality_data))) %>%
+  unnest(stats) %>%
+  ungroup() %>%
+  rename(p_value_raw = p_value)
+
+detail_mortality_results <- detail_mortality_results_raw %>%
+  mutate(
+    p_value_adj = p.adjust(p_value_raw, method = "BH"),
+    p_label = case_when(
+      p_value_adj < 0.001 ~ "q<0.001*",
+      p_value_adj < 0.01  ~ paste0("q=", sprintf("%.3f", p_value_adj), "*"),
+      p_value_adj < 0.1   ~ paste0("q=", sprintf("%.2f",  p_value_adj), "*"),
+      TRUE                ~ "NS"),
+    OR_display       = case_when(is.infinite(OR) & OR > 0 ~ 20, OR < 0.1 | OR == 0 ~ 0.1, TRUE ~ OR),
+    OR_lower_display = case_when(is.infinite(lower_CI) | lower_CI < 0.1 ~ 0.1, TRUE ~ lower_CI),
+    OR_upper_display = case_when(is.infinite(upper_CI) | upper_CI > 20 ~ 20, TRUE ~ upper_CI),
+    fill_color       = ifelse(p_value_adj < 0.1,
+                              category_detail_colors[as.character(category_detail)],
+                              "white")
+  ) %>%
+  arrange(OR_display) %>%
+  mutate(category_detail = factor(category_detail, levels = category_detail))
+
+n_cat_detail <- nrow(detail_mortality_results)
+
+supp_panel_b <- ggplot(detail_mortality_results,
+                       aes(y = category_detail, x = OR_display)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "gray50", linewidth = 0.8) +
+  geom_errorbarh(aes(xmin = OR_lower_display, xmax = OR_upper_display,
+                     color = category_detail),
+                 height = 0.15, linewidth = 0.8, alpha = 0.7) +
+  geom_point(aes(size = n_patients, fill = fill_color, color = category_detail),
+             shape = 21, stroke = 1.5) +
+  scale_fill_identity() +
+  scale_color_manual(values = category_detail_colors, guide = "none") +
+  geom_text(aes(x = OR_upper_display, label = p_label),
+            hjust = -0.15, size = 2.8, fontface = "italic") +
+  annotate("segment", x = 0.55, xend = 0.15,
+           y = n_cat_detail + 1.2, yend = n_cat_detail + 1.2,
+           arrow = arrow(length = unit(0.25, "cm"), type = "closed"),
+           color = "gray30", linewidth = 0.8) +
+  annotate("text", x = 0.3, y = n_cat_detail + 1.8,
+           label = "Lower mortality", hjust = 0.5, size = 2.8,
+           fontface = "bold", color = "gray30") +
+  annotate("segment", x = 1.8, xend = 6,
+           y = n_cat_detail + 1.2, yend = n_cat_detail + 1.2,
+           arrow = arrow(length = unit(0.25, "cm"), type = "closed"),
+           color = "gray30", linewidth = 0.8) +
+  annotate("text", x = 3.5, y = n_cat_detail + 1.8,
+           label = "Higher mortality", hjust = 0.5, size = 2.8,
+           fontface = "bold", color = "gray30") +
+  scale_size_continuous(range = c(3, 12)) +
+  scale_x_continuous(
+    trans  = "log10",
+    breaks = c(0.1, 0.5, 1, 2, 5, 10, 20),
+    labels = c("0.1", "0.5", "1", "2", "5", "10", ">10"),
+    limits = c(0.08, 35)) +
+  coord_cartesian(ylim = c(0.5, n_cat_detail + 2.5), clip = "off") +
+  labs(x = "Odds Ratio (log scale)", y = "", title = "B") +
+  forest_theme +
+  theme(axis.text.y = element_text(size = 9, face = "bold"),
+        plot.margin = margin(5, 35, 5, 5),
+        plot.title  = element_text(face = "bold", size = 12))
+
+# Panel B: 2x2 POPS vs Mortality
+mortality_patient_level <- mortality_data %>%
+  select(`Patient ID`, died) %>%
+  filter(!is.na(died)) %>%
+  left_join(
+    mortality_unique %>%
+      group_by(`Patient ID`) %>%
+      summarise(has_pops_organism = any(is_pops_organism), .groups = "drop"),
+    by = "Patient ID"
+  ) %>%
+  mutate(has_pops_organism = replace_na(has_pops_organism, FALSE))
+
+cat("Patient-level mortality table n:", nrow(mortality_patient_level), "\n")
+
+cont_table_mort <- table(
+  "Died" = mortality_patient_level$died,
+  "POPS" = mortality_patient_level$has_pops_organism
+)
+fisher_mort <- fisher.test(cont_table_mort)
+p_text_mort <- ifelse(fisher_mort$p.value < 0.0001, "p < 0.0001",
+                      paste0("p = ", sprintf("%.3f", fisher_mort$p.value)))
+
+plot_mort_2x2 <- mortality_patient_level %>%
+  mutate(
+    died_label = ifelse(died == 1, "Yes", "No"),
+    pops_label = ifelse(has_pops_organism, "Yes", "No")
+  ) %>%
+  count(died_label, pops_label) %>%
+  group_by(pops_label) %>%
+  mutate(
+    total = sum(n),
+    pct   = round(n / total * 100, 1),
+    label = paste0(n, "\n(", pct, "%)")
+  ) %>%
+  ungroup()
+
+panel_b_new <- ggplot(plot_mort_2x2,
+                      aes(x = died_label, y = pops_label, fill = pct)) +
+  geom_tile(color = "white", linewidth = 2) +
+  geom_text(aes(label = label), size = 4, fontface = "bold") +
+  annotate("text", x = 1.5, y = 2.6, label = p_text_mort,
+           size = 3.5, fontface = "italic", color = "gray30", hjust = 0.5) +
+  scale_fill_gradient(low = "#d1e5f0", high = "#08519c", guide = "none") +
+  scale_x_discrete(limits = c("No", "Yes"), labels = c("No" = "Survived", "Yes" = "Died")) +
+  labs(x = "", y = "POPS Organism Identified", title = "B") +
+  theme_minimal() +
+  theme(axis.text = element_text(size = 9), axis.title = element_text(size = 9),
+        legend.position = "none", panel.grid = element_blank(),
+        plot.margin = margin(15, 10, 5, 10),
+        aspect.ratio = 1) +
+  coord_cartesian(clip = "off")
+
+supp_panel_c <- supp_panel_b + labs(title = "C")
+
+right_column <- plot_grid(
+  panel_b_new + theme(plot.margin = margin(5, 5, 2, 5)),
+  supp_panel_c + theme(plot.margin = margin(2, 35, 5, 5)),
+  ncol        = 1,
+  align       = "v",
+  axis        = "lr",
+  rel_heights = c(0.6, 0.4)
+)
+
+supp_mort_figure <- plot_grid(
+  supp_panel_a, right_column,
+  ncol       = 2,
+  align      = "h",
+  axis       = "tb",
+  rel_widths = c(1.5, 1)
+)
+
+ggsave("Outputs/SuppFig_mortality_organism_category.svg", supp_mort_figure,
+       width = 32, height = 18, units = "cm", device = svglite::svglite)
+ggsave("Outputs/SuppFig_mortality_organism_category.pdf", supp_mort_figure,
+       width = 32, height = 18, units = "cm")
+
+# ============================================================================
+# OUTPUT: SUPPLEMENTARY TABLE 6 — POPS diagnoses by patient
+# Simplified to 4 columns only (Patient ID, POPS Diagnosis, How Diagnosis
+# Was Made, CMT Testing). Age/Sex/Days from Transplant/Organ Transplanted
+# were removed from this table as a de-identification measure — that level
+# of per-patient demographic/timing detail, combined with rare diagnoses in
+# a single-center cohort, was judged too re-identifiable for public release.
+# ============================================================================
+sot_cf <- read.csv("Input/SOT_pub_dataset.csv", check.names = FALSE)
+
+dx_long_cf <- bind_rows(lapply(1:5, function(i) {
+  sot_cf %>%
+    select(pid = `Patient ID`,
+           dx  = all_of(paste0("Diagnosis ", i)),
+           mth = all_of(paste0("Diagnosis ", i, " Method"))) %>%
+    mutate(dx = as.character(dx), mth = as.character(mth)) %>%
+    filter(!is.na(dx) & trimws(dx) != "" & dx != "nan") %>%
+    filter(!grepl("st.*louis", dx, ignore.case = TRUE))
+})) %>%
+  mutate(
+    diagnosis_clean = case_when(
+      grepl("^Coccidi", dx, ignore.case = TRUE) ~ "Coccidioides",  # FIX: catches misspelling
+      TRUE ~ trimws(dx)
+    )
+  )
+
+pops_diagnoses_output <- dx_long_cf %>%
+  filter(sapply(diagnosis_clean, is_pops_organism)) %>%
+  select(
+    `Patient ID`             = pid,
+    `POPS Diagnosis`         = diagnosis_clean,
+    `How Diagnosis Was Made` = mth
+  ) %>%
+  mutate(
+    # NOTE: not derivable from the source dataset — requires chart review
+    # of the specific confirmatory test used (culture, PCR, antibody, etc.).
+    # Filled in manually for publication; see README. Also note the
+    # published table rolls some entries up to genus/category level
+    # (e.g. individual Aspergillus/Rhizopus species -> "Aspergillus" /
+    # "Mucormycosis") as a manual curation step not reproduced here.
+    `CMT Testing`            = NA_character_
+  ) %>%
+  distinct() %>%
+  arrange(`Patient ID`, `POPS Diagnosis`)
+
+write.csv(pops_diagnoses_output,
+          "Outputs/SuppTable6_POPS_diagnoses_by_patient.csv",
+          row.names = FALSE, na = "")
+
+# =============================================================================
+# SUPPLEMENTARY TABLES 4 & 5: Sensitivity / Specificity
+# Uses all 145 patients
+# =============================================================================
+library(dplyr)
+library(tidyr)
+
+sot_ss <- read.csv("Input/SOT_pub_dataset.csv", check.names = FALSE)
+all_pids <- unique(sot_ss[["Patient ID"]])
+
+# ============================================================================
+# GENUS EXTRACTION
+# ============================================================================
+get_genus <- function(name) {
+  name <- trimws(name)
+  if (grepl("saksenaea|^mucor|^rhizopus", name, ignore.case=TRUE)) return("Mucorales")
+  if (grepl("lomentospora|scedosporium",  name, ignore.case=TRUE)) return("Lomentospora")
+  if (grepl("^CMV$|^cytomegalovirus",     name, ignore.case=TRUE)) return("CMV")
+  if (grepl("epstein|^EBV",              name, ignore.case=TRUE)) return("EBV")
+  if (grepl("HSV.?1|HSV1",               name, ignore.case=TRUE)) return("HSV-1")
+  if (grepl("HSV.?2|HSV2",               name, ignore.case=TRUE)) return("HSV-2")
+  if (grepl("varicella|^VZV$",           name, ignore.case=TRUE)) return("VZV")   # FIX: VZV genus
+  if (grepl("parvovirus",                name, ignore.case=TRUE)) return("Parvovirus")
+  if (grepl("adenovirus",                name, ignore.case=TRUE)) return("Adenovirus")
+  if (grepl("parainfluenza",             name, ignore.case=TRUE)) return("Parainfluenza")
+  if (grepl("rhinovirus",                name, ignore.case=TRUE)) return("Rhinovirus")
+  if (grepl("sars.cov|covid",            name, ignore.case=TRUE)) return("SARS-CoV-2")
+  if (grepl("^RSV$|respiratory syncytial", name, ignore.case=TRUE)) return("RSV")
+  if (grepl("^coccidi",                  name, ignore.case=TRUE)) return("Coccidioides")  
+  if (grepl("^Mycobacterium|^M\\.",      name, ignore.case=TRUE)) {
+    parts <- strsplit(name, " ")[[1]]
+    if (length(parts) >= 2) return(paste0("M. ", tools::toTitleCase(tolower(parts[2]))))
+    return("Mycobacterium")
+  }
+  if (grepl("^Staphylococcus aureus",    name, ignore.case=TRUE)) return("Staphylococcus aureus")
+  if (grepl("^Streptococcus pneumoniae", name, ignore.case=TRUE)) return("Streptococcus pneumoniae")
+  if (grepl("^Streptococcus pyogenes",   name, ignore.case=TRUE)) return("Streptococcus pyogenes")
+  if (grepl("^Pseudomonas aeruginosa",   name, ignore.case=TRUE)) return("Pseudomonas aeruginosa")
+  if (grepl("^M\\. tuberculosis",        name, ignore.case=TRUE)) return("M. tuberculosis")
+  strsplit(trimws(name), " ")[[1]][1]
+}
+
+get_category <- function(g) {
+  if (grepl("^Mycobacteri|^M\\.", g, ignore.case=TRUE)) return("POPS Mycobacteria")
+  if (grepl("^Balamuthia|^Toxoplasma|^Leishmania|^Trypanosoma|^Cryptosporidium|^Plasmodium|^Microsporidia", g, ignore.case=TRUE)) return("POPS Parasites") # FIX: parasite branch was missing, fell through to Other Bacteria
+  if (grepl("^Aspergillus|Mucorales|^Coccidioides|^Cryptococcus|^Fusarium|^Histoplasma|Lomentospora|^Neoconidiobolus|Pneumocystis|^Scedosporium|^Trichosporon|^Phaeoacremonium|^Blastomyces", g, ignore.case=TRUE)) return("POPS Fungi")
+  if (grepl("^Adenovirus|^Parvovirus", g, ignore.case=TRUE)) return("POPS DNA virus")
+  if (grepl("^Bartonella|^Bordetella|^Borrelia|^Burkholderia|^Chlamydia|^Legionella|^Leptospira|^Listeria|^Mycoplasma|^Nocardia|^Shigella|^Ureaplasma", g, ignore.case=TRUE)) return("POPS Bacteria")
+  if (grepl("^Rhinovirus|^Parainfluenza|SARS-CoV-2|^RSV", g, ignore.case=TRUE)) return("ssRNA virus")
+  if (grepl("^CMV$|^EBV$|^HSV|^HHV|torque teno|polyomavirus|^VZV$|varicella", g, ignore.case=TRUE)) return("Other DNA virus")  # FIX: VZV -> Other DNA virus
+  if (grepl("virus|adenovirus|parvovirus|RSV|rhinovirus|parainfluenza|SARS", g, ignore.case=TRUE)) return("Other DNA virus")
+  if (grepl("^Candida|^Malassezia", g, ignore.case=TRUE)) return("Other Fungi")
+  return("Other Bacteria")
+}
+
+# ============================================================================
+# BUILD DIAGNOSIS TABLE (genus level) — all 145 patients
+# ============================================================================
+dx_long_ss <- bind_rows(lapply(1:5, function(i) {
+  sot_ss %>%
+    select(pid = `Patient ID`,
+           dx  = all_of(paste0("Diagnosis ", i)),
+           mth = all_of(paste0("Diagnosis ", i, " Method"))) %>%
+    mutate(dx = as.character(dx), mth = as.character(mth)) %>%
+    filter(!is.na(dx) & trimws(dx) != "" & dx != "nan") %>%
+    filter(!grepl("st.*louis", dx, ignore.case=TRUE))
+})) %>%
+  mutate(
+    genus  = sapply(dx, get_genus),
+    cat    = sapply(genus, get_category),
+    method = case_when(
+      grepl("mNGS only",               mth, ignore.case=TRUE) ~ "mNGS only",
+      grepl("mNGS first|simultaneous", mth, ignore.case=TRUE) ~ "mNGS first or simultaneous",
+      grepl("CMT first",               mth, ignore.case=TRUE) ~ "CMT first",
+      grepl("CMT only",                mth, ignore.case=TRUE) ~ "CMT only",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(method))
+
+# ============================================================================
+# BUILD DETECTION TABLE (genus level) — all 145 patients
+# ============================================================================
+org_lookup_ss <- c(
+  "Rhizopus delemar"="Mucorales","Rhizopus microsporus"="Mucorales",
+  "Rhizopus spp."="Mucorales","Saksenaea vasiformis"="Mucorales",
+  "Cytomegalovirus"="CMV","Cytomegalovirus (CMV)"="CMV","CMV "="CMV",
+  "Epstein-Barr Virus"="EBV","Epstein Barr Virus"="EBV",
+  "Epstein-Barr virus"="EBV","Epstein-Barr virus (EBV)"="EBV",
+  "HSV1"="HSV-1"," HSV2"="HSV-2","HSV2"="HSV-2",
+  "Herpes simplex virus 1"="HSV-1","Herpes simplex virus 1 "="HSV-1",
+  "Herpes simplex virus type 1 (HSV-1)"="HSV-1",
+  "VZV"="Varicella-zoster virus (VZV)",  
+  "Human parvovirus B19"="Parvovirus B19",
+  "Human adenovirus B"="Adenovirus","Human adenovirus B "="Adenovirus",
+  "BK polyomavirus"="Human polyomavirus spp.",
+  "BK polyomavirus (Betapolyomavirus hominis)"="Human polyomavirus spp.",
+  "JC polyomavirus"="Human polyomavirus spp.",
+  "Human polyomavirus 6"="Human polyomavirus spp.",
+  "Human polyomavirus 7"="Human polyomavirus spp.",
+  "Torque teno virus 28"="Torque teno virus",
+  "Lomentospora prolificans"="Lomentospora/Scedosporium",
+  "Kaposi sarcoma associated herpesvirus"="HHV-8",
+  "Mycobacterium tuberculosis"="M. tuberculosis",
+  "Mycobacterium Tuberculosis"="M. tuberculosis",
+  "Pulmonary TB"="M. tuberculosis","TB"="M. tuberculosis"
+)
+
+det_long_ss <- bind_rows(lapply(1:10, function(i) {
+  sot_ss %>%
+    select(pid = `Patient ID`,
+           org = all_of(paste0("Organism ", i))) %>%
+    mutate(org = as.character(org)) %>%
+    filter(!is.na(org) & trimws(org) != "" & org != "nan")
+})) %>%
+  mutate(
+    org   = trimws(org),
+    org   = ifelse(org %in% names(org_lookup_ss), org_lookup_ss[org], org),
+    genus = sapply(org, get_genus),
+    cat   = sapply(genus, get_category)
+  )
+
+# ============================================================================
+# GENUS-LEVEL METRICS FUNCTION
+# ============================================================================
+compute_genus_metrics <- function(label, genera_set) {
+  dx_by_pid  <- dx_long_ss %>% filter(genus %in% genera_set) %>%
+    group_by(pid) %>% summarise(genera = list(unique(genus)), .groups="drop")
+  det_by_pid <- det_long_ss %>% filter(genus %in% genera_set) %>%
+    group_by(pid) %>% summarise(genera = list(unique(genus)), .groups="drop")
+  
+  dx_pids  <- dx_by_pid$pid
+  det_pids <- det_by_pid$pid
+  
+  tp_pids <- character(0)
+  for (pid in intersect(dx_pids, det_pids)) {
+    dx_g  <- dx_by_pid$genera[dx_by_pid$pid == pid][[1]]
+    det_g <- det_by_pid$genera[det_by_pid$pid == pid][[1]]
+    if (length(intersect(dx_g, det_g)) > 0) tp_pids <- c(tp_pids, pid)
+  }
+  
+  fn_pids <- setdiff(dx_pids, tp_pids)
+  fp_pids <- character(0)
+  for (pid in det_pids) {
+    det_g <- det_by_pid$genera[det_by_pid$pid == pid][[1]]
+    dx_g  <- if (pid %in% dx_pids) dx_by_pid$genera[dx_by_pid$pid == pid][[1]] else character(0)
+    if (length(setdiff(det_g, dx_g)) > 0) fp_pids <- c(fp_pids, pid)
+  }
+  fp_pids <- unique(fp_pids)
+  tn_pids <- setdiff(all_pids, union(dx_pids, det_pids))
+  
+  n_dx <- length(dx_pids)
+  tp <- length(tp_pids)
+  fn <- length(fn_pids)
+  fp <- length(fp_pids)
+  tn <- length(tn_pids)
+  
+  fmt <- function(x) if (is.na(x)) "\u2014" else sprintf("%.1f%%", x * 100)
+  data.frame(
+    Category            = label,
+    `N final dx`        = n_dx,
+    `N mNGS detected`   = length(det_pids),
+    TP=tp, FP=fp, FN=fn, TN=tn,
+    Sensitivity         = fmt(if(tp+fn>0) tp/(tp+fn) else NA),
+    Specificity         = fmt(if(tn+fp>0) tn/(tn+fp) else NA),
+    PPV                 = fmt(if(tp+fp>0) tp/(tp+fp) else NA),
+    NPV                 = fmt(if(tn+fn>0) tn/(tn+fn) else NA),
+    check.names = FALSE
+  )
+}
+
+# ============================================================================
+# SUPPLEMENTARY TABLE 4: Per-organism sens/spec
+# ============================================================================
+all_genera <- unique(dx_long_ss$genus)
+supp_table3 <- bind_rows(lapply(sort(all_genera), function(g) {
+  compute_genus_metrics(g, g)
+})) %>%
+  left_join(dx_long_ss %>% distinct(genus, cat) %>% rename(Category=genus, Organism_category=cat),
+            by="Category") %>%
+  arrange(Organism_category, desc(`N final dx`))
+
+cat("=== SUPPLEMENTARY TABLE 4: Per-organism sens/spec ===\n")
+print(supp_table3, row.names=FALSE)
+write.csv(supp_table3, "Outputs/SuppTable4_organism_sensspec.csv", row.names=FALSE)
+
+# ============================================================================
+# SUPPLEMENTARY TABLE 5: Category-level sens/spec
+# ============================================================================
+pops_bact_g  <- unique(dx_long_ss$genus[dx_long_ss$cat == "POPS Bacteria"])
+pops_fungi_g <- unique(dx_long_ss$genus[dx_long_ss$cat == "POPS Fungi"])
+pops_dna_g   <- unique(dx_long_ss$genus[dx_long_ss$cat == "POPS DNA virus"])
+myco_g       <- unique(dx_long_ss$genus[dx_long_ss$cat == "POPS Mycobacteria"])
+pops_para_g  <- unique(dx_long_ss$genus[dx_long_ss$cat == "POPS Parasites"])
+other_bact_g <- unique(dx_long_ss$genus[dx_long_ss$cat == "Other Bacteria"])
+other_dna_g  <- unique(dx_long_ss$genus[dx_long_ss$cat == "Other DNA virus"])
+rna_pids     <- unique(dx_long_ss$pid[dx_long_ss$cat == "ssRNA virus"])
+
+rna_row <- data.frame(
+  Category="ssRNA viruses", `N final dx`=length(rna_pids),
+  `N mNGS detected`=0,
+  TP=0, FP=0, FN=length(rna_pids), TN=length(all_pids)-length(rna_pids),
+  Sensitivity="0.0%", Specificity="100.0%", PPV="\u2014",
+  NPV=sprintf("%.1f%%", length(all_pids[!all_pids %in% rna_pids]) /
+                (length(all_pids[!all_pids %in% rna_pids]) + length(rna_pids)) * 100),
+  check.names=FALSE)
+
+supp_table4 <- bind_rows(
+  compute_genus_metrics("POPS Bacteria",     pops_bact_g),
+  compute_genus_metrics("POPS Fungi",        pops_fungi_g),
+  compute_genus_metrics("POPS DNA viruses",  pops_dna_g),
+  compute_genus_metrics("POPS Mycobacteria", myco_g),
+  compute_genus_metrics("POPS Parasites",    pops_para_g),
+  compute_genus_metrics("Other Bacteria",    other_bact_g),
+  compute_genus_metrics("Other DNA viruses", other_dna_g),
+  rna_row)
+
+cat("\n=== SUPPLEMENTARY TABLE 5: Category sens/spec ===\n")
+print(supp_table4, row.names=FALSE)
+write.csv(supp_table4, "Outputs/SuppTable5_category_sensspec.csv", row.names=FALSE)
+cat("\nSaved: SuppTable4_organism_sensspec.csv and SuppTable5_category_sensspec.csv\n")
+
+# =============================================================================
+# SUPPLEMENTARY FIGURE 1: SANKEY — POPS and OPS
+# Uses 141-patient set (excludes uninterpretable_ids)
+# =============================================================================
+library(ggalluvial)
+
+pops_category_order <- c(
+  "POPS Fungi",
+  "POPS Bacteria",
+  "POPS DNA virus",
+  "POPS Mycobacteria",
+  "POPS Parasites"
+)
+
+ops_category_order <- c(
+  "Fungi",
+  "Bacteria",
+  "DNA virus",
+  "Negative test"
+)
+
+impact_node_order_filtered <- c(
+  "Positive Impact: Change in therapy by mNGS results [include immunosuppression]",
+  "Positive Impact: Procedure done as a result of testing",
+  "Positive Impact: Procedure avoided as a result of testing",
+  "Positive Impact: mNGS resulted in hospital infection prevention intervention",
+  "Neutral Impact, result reflected known diagnosis by conventional microbiological testing",
+  "Neutral Impact: Result showed new organism deemed clinically irrelevant (colonizer, translocation, unrelated to clinical syndrome); no change in management",
+  "Negative Impact, Unnecessary diagnostic investigations or invasive procedures",
+  "Negative Impact, Unnecessary Treatment",
+  "Neutral impact: negative result; no change in diagnosis or management"
+)
+
+pops_colors <- c(
+  "POPS Fungi"        = "#9B30D0",
+  "POPS Bacteria"     = "#3A8EE6",
+  "POPS DNA virus"    = "#F4A736",
+  "POPS Mycobacteria" = "#D62728",
+  "POPS Parasites"    = "#33A02C"
+)
+
+ops_colors <- c(
+  "Fungi"          = "#D4AAEE",
+  "Bacteria"       = "#A8CDEF",
+  "DNA virus"      = "#FAD68B",
+  "Negative test"  = "#CCCCCC"
+)
+
+impact_colors <- c(
+  "Positive Impact: Change in therapy by mNGS results [include immunosuppression]"                                                                             = "#1a7a1a",
+  "Positive Impact: Procedure done as a result of testing"                                                                                                      = "#2ea02e",
+  "Positive Impact: Procedure avoided as a result of testing"                                                                                                   = "#5bbf5b",
+  "Positive Impact: mNGS resulted in hospital infection prevention intervention"                                                                                = "#8fd88f",
+  "Neutral Impact, result reflected known diagnosis by conventional microbiological testing"                                                                     = "#999999",
+  "Neutral Impact: Result showed new organism deemed clinically irrelevant (colonizer, translocation, unrelated to clinical syndrome); no change in management"  = "#bbbbbb",
+  "Negative Impact, Unnecessary diagnostic investigations or invasive procedures"                                                                                = "#f0f0f0",
+  "Negative Impact, Unnecessary Treatment"                                                                                                                       = "#f8f8f8",
+  "Neutral impact: negative result; no change in diagnosis or management"                                                                                        = "#ffffff"
+)
+
+map_impact <- function(x) {
+  case_when(
+    grepl("Change in therapy",                     x, ignore.case = TRUE) ~ "Positive Impact: Change in therapy by mNGS results [include immunosuppression]",
+    grepl("Procedure done",                        x, ignore.case = TRUE) ~ "Positive Impact: Procedure done as a result of testing",
+    grepl("Procedure avoided",                     x, ignore.case = TRUE) ~ "Positive Impact: Procedure avoided as a result of testing",
+    grepl("infection prevention intervention",     x, ignore.case = TRUE) ~ "Positive Impact: mNGS resulted in hospital infection prevention intervention",
+    grepl("known diagnosis",                       x, ignore.case = TRUE) ~ "Neutral Impact, result reflected known diagnosis by conventional microbiological testing",
+    grepl("clinically irrelevant",                 x, ignore.case = TRUE) ~ "Neutral Impact: Result showed new organism deemed clinically irrelevant (colonizer, translocation, unrelated to clinical syndrome); no change in management",
+    grepl("Unnecessary diagnostic investigations", x, ignore.case = TRUE) ~ "Negative Impact, Unnecessary diagnostic investigations or invasive procedures",
+    grepl("Unnecessary Treatment",                 x, ignore.case = TRUE) ~ "Negative Impact, Unnecessary Treatment",
+    grepl("Unable to assess",                      x, ignore.case = TRUE) ~ "Unable to assess",
+    grepl("negative result",                       x, ignore.case = TRUE) ~ "Neutral impact: negative result; no change in diagnosis or management",
+    TRUE                                                                   ~ paste0("UNMATCHED: ", x)
+  )
+}
+
+# =============================================================================
+# BUILD SANKEY EDGES — uses 141-patient set (sot_long_unique_141)
+# =============================================================================
+sankey_edges_long <- sot_long_unique_141 %>%
+  filter(!is.na(category_detail)) %>%
+  mutate(
+    impact_list = strsplit(
+      impact,
+      ";\\s*(?=Positive Impact|Neutral Impact|Negative Impact|Unable to assess)",
+      perl = TRUE
+    )
+  ) %>%
+  unnest(impact_list) %>%
+  filter(!is.na(impact_list) & trimws(impact_list) != "") %>%
+  mutate(
+    impact_clean = map_impact(impact_list)
+  )
+
+sankey_edges <- sankey_edges_long %>%
+  filter(impact_clean != "Unable to assess") %>%
+  count(category = category_detail, impact = impact_clean, name = "freq")
+
+cat("=== Total organism-impact flows (after expansion):", sum(sankey_edges$freq), "===\n")
+cat("=== Unique organisms in sot_long_unique_141:", nrow(sot_long_unique_141 %>% filter(!is.na(category_detail))), "===\n")
+cat("(Flow count >= organism count if any multi-impact organisms exist)\n\n")
+
+# Add negative test rows — using the 141-patient reload
+sot_141_reload <- read.csv("Input/SOT_pub_dataset.csv", check.names = FALSE) %>%
+  filter(!`Patient ID` %in% uninterpretable_ids)
+
+neg_test_edges <- sot_141_reload %>%
+  filter(`Test Result` == "Negative") %>%
+  count(category = "Negative test", impact = `Negative Test Impact`, name = "freq")
+
+sankey_edges <- bind_rows(sankey_edges, neg_test_edges)
+
+sankey_edges_filtered <- sankey_edges %>%
+  mutate(impact = factor(as.character(impact), levels = impact_node_order_filtered)) %>%
+  filter(!is.na(impact))
+
+cat("=== Filtered sankey_edges ===\n")
+print(sankey_edges_filtered, n = Inf)
+
+# ============================================================================
+# HELPER: BUILD AND SAVE SANKEY
+# ============================================================================
+build_sankey_ggplot <- function(edge_data, cat_order, cat_colors, title,
+                                base_filename) {
+  
+  edge_data <- edge_data %>%
+    filter(as.character(category) %in% cat_order, freq > 0) %>%
+    mutate(
+      category = factor(as.character(category), levels = cat_order),
+      impact   = factor(as.character(impact),   levels = impact_node_order_filtered)
+    ) %>%
+    filter(!is.na(category), !is.na(impact))
+  
+  if (nrow(edge_data) == 0) {
+    cat("No edges for:", title, "\n")
+    return(invisible(NULL))
+  }
+  
+  all_colors <- c(cat_colors, impact_colors)
+  
+  p <- ggplot(
+    edge_data,
+    aes(
+      axis1 = category,
+      axis2 = impact,
+      y     = freq
+    )
+  ) +
+    geom_alluvium(
+      aes(fill = category),
+      alpha    = 0.7,
+      width    = 1/4,
+      knot.pos = 0.4
+    ) +
+    geom_stratum(
+      aes(fill = after_stat(stratum)),
+      width     = 1/4,
+      color     = "grey40",
+      linewidth = 0.3
+    ) +
+    geom_text(
+      stat     = "stratum",
+      aes(label = after_stat(stratum)),
+      size     = 3.0,
+      fontface = "bold",
+      color    = "black"
+    ) +
+    scale_fill_manual(
+      values   = all_colors,
+      na.value = "#eeeeee",
+      guide    = "none"
+    ) +
+    scale_x_discrete(
+      limits = c("Organism Group", "Clinical Impact"),
+      expand = expansion(mult = c(0.05, 0.05))
+    ) +
+    labs(
+      title   = title,
+      y       = "Number of organism-impact flows",
+      caption = "Note: organisms with multiple impacts contribute one flow per impact"
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(
+      plot.title       = element_text(hjust = 0.5, face = "bold", size = 13),
+      plot.caption     = element_text(size = 8, color = "gray50", hjust = 0.5),
+      axis.text.x      = element_text(face = "bold", size = 11),
+      axis.text.y      = element_text(size = 9),
+      axis.title.y     = element_text(size = 10),
+      panel.grid       = element_blank(),
+      plot.background  = element_rect(fill = "white", color = NA),
+      panel.background = element_rect(fill = "white", color = NA),
+      plot.margin      = margin(15, 80, 15, 20)
+    )
+  
+  n_cats    <- length(unique(as.character(edge_data$category)))
+  n_impacts <- length(unique(as.character(edge_data$impact)))
+  fig_h     <- max(7, (n_cats + n_impacts) * 0.55 + 2)
+  
+  ggsave(paste0(base_filename, ".svg"), p,
+         width  = 12, height = fig_h, units = "in",
+         device = svglite::svglite,
+         bg     = "white")
+  
+  cat("Saved:", paste0(base_filename, ".svg\n"))
+  return(p)
+}
+
+# ============================================================================
+# BUILD POPS SANKEY
+# ============================================================================
+pops_sankey <- build_sankey_ggplot(
+  edge_data     = sankey_edges_filtered,
+  cat_order     = pops_category_order,
+  cat_colors    = pops_colors,
+  title         = "POPS Organisms \u2192 Clinical Impact",
+  base_filename = "Outputs/SuppFig2a_SOT_sankey_POPS"
+)
+
+# ============================================================================
+# BUILD non-POPS SANKEY
+# ============================================================================
+ops_sankey <- build_sankey_ggplot(
+  edge_data     = sankey_edges_filtered,
+  cat_order     = ops_category_order,
+  cat_colors    = ops_colors,
+  title         = "OPS Organisms \u2192 Clinical Impact",
+  base_filename = "Outputs/SuppFig2b_SOT_sankey_nonPOPS"
+)
+
