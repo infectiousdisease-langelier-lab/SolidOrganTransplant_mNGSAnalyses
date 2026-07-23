@@ -1481,7 +1481,7 @@ supp_fig4 <- plot_grid(supp_panel_fig4 + theme(legend.position = "none"),
 ggsave("Outputs/SuppFig4_utility_prompt.pdf", supp_fig4, width = 5.5, height = 5, units = "in")
 ggsave("Outputs/SuppFig4_utility_prompt.svg", supp_fig4, width = 5.5, height = 5, units = "in",
        device = svglite::svglite)
-write.csv(do.call(rbind, versa_stats), "Outputs/versa_auc_stats.csv", row.names = FALSE
+write.csv(do.call(rbind, versa_stats), "Outputs/versa_auc_stats.csv", row.names = FALSE)
           
 # =============================================================================
 # SUPPLEMENTARY FIGURE 5: MORTALITY BY ORGANISM / CATEGORY (all 145)
@@ -1836,7 +1836,7 @@ supp_table4 <- dx_long_ss %>%
 
 cat("\n=== SUPPLEMENTARY TABLE 4: POPS diagnoses by patient ===\n")
 cat("Rows:", nrow(supp_table4), "| Patients:", n_distinct(supp_table4$`Patient ID`), "\n")
-write.csv(do.call(rbind, versa_stats), "Outputs/versa_auc_stats.csv", row.names = FALSE)
+write.csv(supp_table4, "Outputs/SuppTable4_pops_diagnoses.csv", row.names = FALSE, na = "")
 # =============================================================================
 # SUPPLEMENTARY TABLE 5: Positive impacts (n=141)
 # `Details` is free-text chart review and is filled in manually; see README.
