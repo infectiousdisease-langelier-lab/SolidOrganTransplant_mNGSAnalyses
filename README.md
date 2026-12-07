@@ -11,7 +11,7 @@ The study is a retrospective cohort of 145 solid organ transplant (SOT) recipien
 | Path | Description |
 |---|---|
 | `Input/SOT_publication_data.csv` | De-identified patient-level dataset (145 rows, one per patient and test; 67 columns). |
-| `SOTStudyAnalysis_v12.R` | Analysis script. Generates the tables, figures and text results listed below. |
+| `SOT_Code.R` | Analysis script. Generates the tables, figures and text results listed below. |
 | `Outputs/` | Created by the script. |
 
 ## Running the analysis
@@ -21,7 +21,7 @@ Requirements: R (analyses for the paper used R 4.3.0) and the packages `dplyr`, 
 From the repository root:
 
 ```sh
-Rscript SOTStudyAnalysis_v12.R
+Rscript SOT_Code.R
 ```
 
 The script writes all results to `Outputs/`, including `sessionInfo.txt` with the R and package versions used for that run. Published figures were finalized in Adobe Illustrator (labels, italics, layout), so the raw outputs differ cosmetically from the published versions but contain the same data.
